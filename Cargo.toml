@@ -1,6 +1,13 @@
 [workspace]
 resolver = "2"
-members = ["crates/eval-core", "crates/eval-master", "crates/eval-sim", "crates/eval-stats"]
+members = [
+    "crates/eval-core",
+    "crates/eval-master",
+    "crates/eval-sim",
+    "crates/eval-stats",
+    "crates/eval-report",
+    "crates/eval-adapters",
+]
 
 [workspace.package]
 version = "0.1.0"

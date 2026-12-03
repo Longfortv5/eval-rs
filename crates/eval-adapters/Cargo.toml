@@ -1,0 +1,13 @@
+[package]
+name = "eval-adapters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CSV, Parquet, and QuestDB ILP adapters for eval-rs"
+
+[dependencies]
+arrow-array = "60"
+arrow-schema = "60"
+csv = "1"
+eval-core = { path = "../eval-core" }
+parquet = "60"
