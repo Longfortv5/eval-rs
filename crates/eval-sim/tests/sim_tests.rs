@@ -355,3 +355,76 @@ fn test_sim_end_of_data_counterfactual_sorting_and_invalid_filtering() {
     assert!((t.mfe_pts - 8.0).abs() < 1e-9);
     assert!((t.mae_pts - 3.0).abs() < 1e-9);
 }
+
+#[test]
+fn test_sim_counterfactual_does_not_block_live_and_filters_inverted_bars() {
+    let cfg = SimConfig {
+        spread_pts: 0.0,
+        slippage_pts: 0.0,
+        max_hold_bars: 10,
+        non_overlapping: true,
+        mfe_trail_activate_pts: None,
+        mfe_trail_dist_pts: None,
+    };
+
+    let signals = vec![
+        // Counterfactual signal opens at ts=1000 and stays open until exit at ts=4000.
+        make_counterfactual(make_signal(
+            "cf-1",
+            "NQ",
+            "LONG",
+            100.0,
+            Some(10.0),
+            Some(15.0),
+            1000,
+        )),
+        // Live signal on the SAME symbol at ts=2000 must NOT be blocked by cf-1.
+        make_signal("live-1", "NQ", "LONG", 102.0, Some(10.0), Some(8.0), 2000),
+        // Second counterfactual signal at ts=2500 (< 4000) IS blocked by cf-1.
+        make_counterfactual(make_signal(
+            "cf-2-blocked",
+            "NQ",
+            "LONG",
+            103.0,
+            Some(10.0),
+            Some(10.0),
+            2500,
+        )),
+        // Second live signal at ts=2500 (< 4000) IS blocked by live-1.
+        make_signal(
+            "live-2-blocked",
+            "NQ",
+            "LONG",
+            103.0,
+            Some(10.0),
+            Some(10.0),
+            2500,
+        ),
+    ];
+
+    let bars = vec![
+        make_bar(2000, 100.0, 105.0, 99.0, 102.0),
+        // Inverted bar (high < low) at ts=2500 must be filtered out completely.
+        make_bar(2500, 100.0, 80.0, 150.0, 100.0),
+        make_bar(3000, 102.0, 106.0, 98.0, 104.0),
+        // Bar at ts=4000 hits both cf-1 TP (115.0) and live-1 TP (110.0).
+        make_bar(4000, 104.0, 116.0, 101.0, 115.0),
+    ];
+
+    let trades = simulate_signals(&signals, &bars, &cfg);
+    assert_eq!(trades.len(), 2);
+
+    assert_eq!(trades[0].signal_id, "cf-1");
+    assert!(trades[0].counterfactual);
+    assert_eq!(trades[0].exit_reason, SimExitReason::TakeProfit);
+    assert_eq!(trades[0].exit_ts_ms, 4000);
+    assert!((trades[0].gross_pts - 15.0).abs() < 1e-9);
+    assert!((trades[0].mae_pts - 2.0).abs() < 1e-9);
+
+    assert_eq!(trades[1].signal_id, "live-1");
+    assert!(!trades[1].counterfactual);
+    assert_eq!(trades[1].exit_reason, SimExitReason::TakeProfit);
+    assert_eq!(trades[1].exit_ts_ms, 4000);
+    assert!((trades[1].gross_pts - 8.0).abs() < 1e-9);
+    assert!((trades[1].mae_pts - 4.0).abs() < 1e-9);
+}

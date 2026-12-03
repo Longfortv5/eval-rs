@@ -158,6 +158,7 @@ fn is_valid_bar(bar: &CandleBar) -> bool {
         && is_valid_price(bar.high)
         && is_valid_price(bar.low)
         && is_valid_price(bar.close)
+        && bar.high >= bar.low
 }
 
 fn sanitize_positive_opt(opt: Option<f64>) -> Option<f64> {
@@ -188,7 +189,14 @@ fn resolve_trail_cfg(cfg: &SimConfig) -> Option<(f64, f64)> {
 /// Both `signals` and `bars` are sorted chronologically without mutating the
 /// input slices. Signals with unrecognized sides or non-finite/non-positive
 /// prices are ignored, as are signals with no bars strictly after `sig.ts_ms`
-/// or when `cfg.max_hold_bars == 0`.
+/// or when `cfg.max_hold_bars == 0`. Bars with non-finite/non-positive OHLC
+/// values or inverted high/low (`bar.high < bar.low`) are filtered out.
+///
+/// # Bars Slice Assumption
+///
+/// Because [`CandleBar`] does not carry a symbol field, `bars` is assumed to
+/// represent a single price series (typically one symbol's bar stream). Callers
+/// evaluating symbols with distinct price scales should pass per-symbol slices.
 ///
 /// # Intrabar Exit Priority
 ///
@@ -201,9 +209,14 @@ fn resolve_trail_cfg(cfg: &SimConfig) -> Option<(f64, f64)> {
 /// 4. If the trade remains open, running `mfe_pts` and `mae_pts` are updated
 ///    from the bar's high and low.
 ///
-/// When `cfg.non_overlapping` is `true`, any signal on the same symbol with
-/// `sig.ts_ms < active_exit_ts_ms` is skipped; distinct symbols do not block
-/// each other.
+/// # Non-Overlapping Lock
+///
+/// When `cfg.non_overlapping` is `true`, active trades are tracked by
+/// `(sig.symbol, sig.counterfactual)`: any signal with
+/// `sig.ts_ms < active_exit_ts_ms` for the same `(symbol, counterfactual)`
+/// stream is skipped, while live (`counterfactual: false`) and counterfactual
+/// (`counterfactual: true`) streams enforce non-overlap independently and
+/// distinct symbols do not block each other.
 pub fn simulate_signals(
     signals: &[SignalEvent],
     bars: &[CandleBar],
@@ -224,7 +237,7 @@ pub fn simulate_signals(
 
     let cost = sanitize_nonneg(cfg.spread_pts) + sanitize_nonneg(cfg.slippage_pts);
     let trail_cfg = resolve_trail_cfg(cfg);
-    let mut active_exit_by_symbol: HashMap<&str, i64> = HashMap::new();
+    let mut active_exit_by_stream: HashMap<(&str, bool), i64> = HashMap::new();
     let mut trades = Vec::new();
 
     for sig in sorted_signals {
@@ -234,8 +247,9 @@ pub fn simulate_signals(
         if !is_valid_price(sig.price) {
             continue;
         }
+        let stream_key = (sig.symbol.as_str(), sig.counterfactual);
         if cfg.non_overlapping {
-            if let Some(&active_exit_ts_ms) = active_exit_by_symbol.get(sig.symbol.as_str()) {
+            if let Some(&active_exit_ts_ms) = active_exit_by_stream.get(&stream_key) {
                 if sig.ts_ms < active_exit_ts_ms {
                     continue;
                 }
@@ -257,7 +271,7 @@ pub fn simulate_signals(
         );
 
         if cfg.non_overlapping {
-            active_exit_by_symbol.insert(sig.symbol.as_str(), trade.exit_ts_ms);
+            active_exit_by_stream.insert(stream_key, trade.exit_ts_ms);
         }
         trades.push(trade);
     }
