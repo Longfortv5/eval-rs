@@ -68,6 +68,15 @@ pub struct TearsheetData {
 }
 
 /// Shared state served by the Axum reporting router.
+///
+/// The JSON `serde_json::Value` summary fields follow an additive contract read by
+/// `GET /api/hud` ([`build_hud_snapshot`]) while keeping legacy JSON routes unchanged:
+/// - `spatial_summary`: `{ "symbols": [{ "symbol", "spot", "atr15", "nearest_wall_above": { "dist_pts" }, "nearest_wall_below": { "dist_pts" }, "doors": [{ "name", "status" }] }] }`
+/// - `rosetta_summary`: `{ "zones", "brier_score", "role_accuracy_pct", "max_pending_role_bars", "buffered_transitions", "symbols": <array or map keyed by symbol> }`. Each symbol object may supply `delta_dir`, `ladder_state`, `zone_count`, `flip_lag_pts`, `flip_lag_bars`, `max_pending_role_bars`, `zone_polarity_lags`, `journey_brier: { "brier", "n" }`, `role_accuracy: { "right", "resolved" }`, `buffered_snapshots`, and `latest_snapshot: { "delta_dir", "ladder_state", "zone_count" }`.
+/// - `signals_summary`: `{ "signals_24h" | "signals" | "recent_signals_count", "pending_count" | "pending", "median_mfe_{15,60,90}m_pts", "median_mae_{15,60,90}m_pts", "recent_signals": [{ "family", "symbol", "tf", "side" }], "recent_outcomes" | "outcomes": [{ "mfe_{15,60,90}m_pts", "mae_{15,60,90}m_pts" }] }`
+/// - `exec_summary`: `{ "manual_excluded", "self_hedge_active", "same_zone_stack_active", "slippage_critical_active", "family_bleed_active", "counterfactual": { "saved_pts", "missed_pts", "net_filter_edge_pts" } }`
+/// - `alert_routing_summary`: `{ "flood_active", "flood_limit_60s", "almanac_halted", "almanac_reason", "sinks": [{ "name", "status", "detail" }], "sessions": [{ "symbol", "state", "halted" }] }`
+/// - `runtime_summary`: `{ "ts_ms", "sweep_ms", "sweep_budget_ms", "sweep_history_ms", "rss_mb", "rss_budget_mb", "rss_max_mb", "uptime_s", "zero_exec_authority", "version", "git_sha" }`
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ReportState {
     /// Current health snapshots across registered evaluators.
@@ -78,9 +87,9 @@ pub struct ReportState {
     pub scorecard: Option<ScorecardStats>,
     /// Tool accuracy matrix rows.
     pub tool_accuracy: Vec<ToolAccuracyRow>,
-    /// Structured summary of Rosetta structural zone telemetry.
+    /// Structured summary of Rosetta structural zone telemetry (supports both map and array `symbols`).
     pub rosetta_summary: serde_json::Value,
-    /// Structured summary of signal and counterfactual telemetry.
+    /// Structured summary of signal fidelity, pending counts, and realized horizon outcomes (`recent_outcomes` / `outcomes`).
     pub signals_summary: serde_json::Value,
     /// Optional pre-rendered tearsheet data for `GET /tearsheet`.
     pub tearsheet: Option<TearsheetData>,
@@ -90,13 +99,13 @@ pub struct ReportState {
     /// Structured summary of spatial wall and magnet vision telemetry.
     #[serde(default)]
     pub spatial_summary: serde_json::Value,
-    /// Structured summary of alert routing sinks, sessions, and market guards.
+    /// Structured summary of alert routing sinks, sessions, flood status, and almanac guard.
     #[serde(default)]
     pub alert_routing_summary: serde_json::Value,
-    /// Structured summary of runtime health (sweep latency, RSS, uptime).
+    /// Structured summary of runtime health (sweep latency, budgets, RSS, uptime, authority).
     #[serde(default)]
     pub runtime_summary: serde_json::Value,
-    /// Structured summary of execution audit checks and filter counterfactuals.
+    /// Structured summary of execution audit checks (`self_hedge_active`, `same_zone_stack_active`, `slippage_critical_active`, `family_bleed_active`) and filter counterfactuals.
     #[serde(default)]
     pub exec_summary: serde_json::Value,
 }

@@ -144,6 +144,21 @@ impl MasterRunner {
         self.router.active_alerts()
     }
 
+    /// Returns `true` if any evaluator's alert flood circuit breaker is currently tripped
+    /// within the trailing 60-second window at `now_ms`.
+    pub fn is_flood_tripped(&self, now_ms: i64) -> bool {
+        self.router.is_flood_tripped(now_ms)
+    }
+
+    /// Returns the total number of unpersisted lifecycle findings currently buffered
+    /// for telemetry store retry across all evaluators.
+    pub fn pending_store_findings_count(&self) -> usize {
+        self.pending_store_findings
+            .values()
+            .map(VecDeque::len)
+            .sum()
+    }
+
     /// Executes one phased evaluation pass across all registered evaluators at `now_ms`.
     ///
     /// Evaluators run in strictly ascending `phase` order and concurrently within each phase via

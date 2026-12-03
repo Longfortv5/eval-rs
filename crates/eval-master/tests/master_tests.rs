@@ -1301,4 +1301,94 @@ async fn test_runner_retries_unpersisted_lifecycle_findings_after_transient_stor
     let h4 = runner.run_once(46_000).await;
     assert_eq!(h4[0].status, EvaluatorStatus::Healthy);
     assert_eq!(store.findings.lock().unwrap().len(), 1);
+    assert_eq!(runner.pending_store_findings_count(), 0);
+}
+
+#[tokio::test]
+async fn test_router_and_runner_flood_tripped_and_pending_store_count_getters() {
+    // 1. AlertRouter::is_flood_tripped respects the trailing 60s window and clean recovery.
+    let mut router = AlertRouter::new(AlertRouterConfig::default());
+    assert!(!router.is_flood_tripped(10_000));
+
+    let flood_batch: Vec<Finding> = (0..12)
+        .map(|i| {
+            make_finding(
+                "spatial_eval",
+                "WALL_BREACH",
+                Severity::Critical,
+                &format!("E-{i}"),
+                10_000,
+            )
+        })
+        .collect();
+    let events = router.process_sweep("spatial_eval", flood_batch, 10_000);
+    assert!(events
+        .iter()
+        .any(|e| e.state == AlertState::FloodSuppressed));
+    assert!(router.is_flood_tripped(10_000));
+    assert!(router.is_flood_tripped(69_999));
+    assert!(
+        !router.is_flood_tripped(70_000),
+        "flood window must expire after 60s"
+    );
+
+    // 2. MasterRunner::is_flood_tripped + pending_store_findings_count across evaluators.
+    let hang_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let store = Arc::new(FlakyStore {
+        hang_next: Arc::clone(&hang_flag),
+        findings: Mutex::new(Vec::new()),
+    });
+    let mut runner = MasterRunner::new(
+        AlertRouter::new(AlertRouterConfig::default()),
+        vec![Arc::new(RecordingSink::default())],
+        store,
+        500,
+    )
+    .with_io_timeout_ms(30);
+
+    let batch_a: Vec<Finding> = (0..12)
+        .map(|i| {
+            make_finding(
+                "eval_a",
+                "CRIT_A",
+                Severity::Critical,
+                &format!("A-{i}"),
+                1_000,
+            )
+        })
+        .collect();
+    let batch_b = vec![make_finding(
+        "eval_b",
+        "WARN_B",
+        Severity::Warn,
+        "B-0",
+        1_000,
+    )];
+    runner
+        .register(
+            Box::new(HealthyEvaluator::new("eval_a", batch_a)),
+            Duration::from_secs(15),
+        )
+        .unwrap();
+    runner
+        .register(
+            Box::new(HealthyEvaluator::new("eval_b", batch_b)),
+            Duration::from_secs(15),
+        )
+        .unwrap();
+
+    assert!(!runner.is_flood_tripped(1_000));
+    assert_eq!(runner.pending_store_findings_count(), 0);
+
+    let _ = runner.run_once(1_000).await;
+    assert!(runner.is_flood_tripped(1_000));
+    assert!(runner.is_flood_tripped(60_999));
+    assert!(!runner.is_flood_tripped(61_000));
+    // eval_a buffered 10 Fired + 1 FloodSuppressed = 11; eval_b buffered 1 Warn => 12 total.
+    assert_eq!(runner.pending_store_findings_count(), 12);
+
+    hang_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+    let h2 = runner.run_once(16_000).await;
+    assert!(h2.iter().all(|h| h.status == EvaluatorStatus::Healthy));
+    assert_eq!(runner.pending_store_findings_count(), 0);
 }

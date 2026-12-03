@@ -50,7 +50,7 @@ pub struct AlertRouter {
     cfg: AlertRouterConfig,
     active: HashMap<String, HashMap<String, ActiveAlert>>,
     critical_window: HashMap<String, VecDeque<i64>>,
-    flood_tripped: HashSet<String>,
+    flood_tripped: HashMap<String, i64>,
     clean_streak: HashMap<String, u32>,
 }
 
@@ -61,7 +61,7 @@ impl AlertRouter {
             cfg,
             active: HashMap::new(),
             critical_window: HashMap::new(),
-            flood_tripped: HashSet::new(),
+            flood_tripped: HashMap::new(),
             clean_streak: HashMap::new(),
         }
     }
@@ -69,6 +69,26 @@ impl AlertRouter {
     /// Returns the number of currently active (unresolved) alerts tracked for `eval_name`.
     pub fn active_count(&self, eval_name: &str) -> usize {
         self.active.get(eval_name).map_or(0, HashMap::len)
+    }
+
+    /// Returns `true` if any evaluator's flood circuit breaker is currently tripped
+    /// within the trailing 60-second window at `now_ms`.
+    pub fn is_flood_tripped(&self, now_ms: i64) -> bool {
+        self.flood_tripped
+            .iter()
+            .any(|(eval_name, &tripped_at_ms)| {
+                if self.cfg.flood_critical_limit_60s == 0 {
+                    now_ms.saturating_sub(tripped_at_ms) < FLOOD_WINDOW_MS
+                } else {
+                    self.critical_window.get(eval_name).is_some_and(|queue| {
+                        queue
+                            .iter()
+                            .filter(|&&ts_ms| now_ms.saturating_sub(ts_ms) < FLOOD_WINDOW_MS)
+                            .count()
+                            >= self.cfg.flood_critical_limit_60s
+                    })
+                }
+            })
     }
 
     /// Returns a read-only snapshot of all currently unresolved active alerts across evaluators,
@@ -155,7 +175,12 @@ impl AlertRouter {
             }
         }
 
-        if !suppressed_criticals.is_empty() && self.flood_tripped.insert(eval_name.to_string()) {
+        if !suppressed_criticals.is_empty()
+            && self
+                .flood_tripped
+                .insert(eval_name.to_string(), now_ms)
+                .is_none()
+        {
             events.push(self.build_flood_event(eval_name, &suppressed_criticals, now_ms));
         }
 

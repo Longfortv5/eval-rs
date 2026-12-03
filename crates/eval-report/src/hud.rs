@@ -12,11 +12,13 @@ use serde_json::{json, Value};
 use crate::{ReportState, ToolAccuracyRow};
 
 const DEFAULT_SWEEP_BUDGET_MS: f64 = 50.0;
-const WARN_SWEEP_MS: f64 = 35.0;
+const SWEEP_WARN_RATIO: f64 = 0.70;
 const DEFAULT_RSS_BUDGET_MB: f64 = 150.0;
-const WARN_RSS_MB: f64 = 120.0;
+const RSS_WARN_RATIO: f64 = 0.80;
 const DEFAULT_RSS_MAX_MB: f64 = 512.0;
+const SWEEP_STALE_MS: i64 = 30_000;
 const MAX_FINDINGS_PER_BOX: usize = 50;
+const MAX_SWEEP_HISTORY: usize = 120;
 
 /// Strict four-state traffic-light classification for HUD boxes and overall verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -231,21 +233,18 @@ where
             .then_with(|| a.finding_id.cmp(&b.finding_id))
     });
 
-    let mut seen_ids: HashSet<&str> = HashSet::with_capacity(active_list.len());
+    let mut seen_fps: HashSet<String> = HashSet::with_capacity(active_list.len());
     let mut out = Vec::with_capacity(active_list.len().min(MAX_FINDINGS_PER_BOX));
     for f in active_list {
         if out.len() >= MAX_FINDINGS_PER_BOX {
             break;
         }
-        seen_ids.insert(f.finding_id.as_str());
-        out.push(to_hud_finding(f, now_ms, true));
+        if seen_fps.insert(f.fingerprint()) {
+            out.push(to_hud_finding(f, now_ms, true));
+        }
     }
 
-    let mut recent_list: Vec<&Finding> = state
-        .findings
-        .iter()
-        .filter(|f| predicate(f) && !seen_ids.contains(f.finding_id.as_str()))
-        .collect();
+    let mut recent_list: Vec<&Finding> = state.findings.iter().filter(|f| predicate(f)).collect();
     recent_list.sort_by(|a, b| {
         b.ts_ms
             .cmp(&a.ts_ms)
@@ -257,7 +256,9 @@ where
         if out.len() >= MAX_FINDINGS_PER_BOX {
             break;
         }
-        out.push(to_hud_finding(f, now_ms, false));
+        if seen_fps.insert(f.fingerprint()) {
+            out.push(to_hud_finding(f, now_ms, false));
+        }
     }
 
     out
@@ -276,8 +277,18 @@ fn collect_reasons(
     }
     if let Some(h) = health {
         if h.status != EvaluatorStatus::Healthy {
-            if let Some(err) = h.last_error.as_deref().filter(|s| !s.trim().is_empty()) {
-                let msg = format!("{}: {err}", h.name);
+            let detail = h
+                .last_error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(match h.status {
+                    EvaluatorStatus::Unhealthy => "evaluator unhealthy",
+                    EvaluatorStatus::Degraded => "evaluator degraded",
+                    EvaluatorStatus::Healthy => "",
+                });
+            if !detail.is_empty() {
+                let msg = format!("{}: {detail}", h.name);
                 if !reasons.contains(&msg) {
                     reasons.push(msg);
                 }
@@ -347,24 +358,70 @@ fn spatial_has_data(v: &Value) -> bool {
     has_meaningful_json(v)
 }
 
+fn rosetta_symbol_has_data(entry: &Value) -> bool {
+    let Some(obj) = entry.as_object() else {
+        return false;
+    };
+    if obj
+        .get("buffered_snapshots")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n > 0)
+    {
+        return true;
+    }
+    if obj.get("latest_snapshot").is_some_and(Value::is_object) {
+        return true;
+    }
+    if obj
+        .get("zone_count")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n > 0)
+    {
+        return true;
+    }
+    // Support compact array-form rows without `buffered_snapshots` / `latest_snapshot`.
+    let has_delta = obj
+        .get("delta_dir")
+        .or_else(|| obj.get("delta"))
+        .is_some_and(|x| !x.is_null());
+    let has_ladder = obj
+        .get("ladder_state")
+        .or_else(|| obj.get("ladder"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    has_delta || has_ladder
+}
+
 fn rosetta_has_data(v: &Value) -> bool {
     if let Some(arr) = v.get("symbols").and_then(Value::as_array) {
-        return !arr.is_empty();
+        if arr.iter().any(rosetta_symbol_has_data) {
+            return true;
+        }
     }
     if let Some(obj) = v.get("symbols").and_then(Value::as_object) {
-        return !obj.is_empty();
-    }
-    if let Some(n) = v.get("zones").and_then(Value::as_u64) {
-        if n > 0 {
+        if obj.values().any(rosetta_symbol_has_data) {
             return true;
         }
     }
-    if let Some(n) = v.get("snapshots").and_then(Value::as_u64) {
-        if n > 0 {
-            return true;
-        }
+    if v.get("zones")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n > 0)
+    {
+        return true;
     }
-    has_meaningful_json(v)
+    if v.get("snapshots")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n > 0)
+    {
+        return true;
+    }
+    if v.get("buffered_transitions")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n > 0)
+    {
+        return true;
+    }
+    false
 }
 
 fn signals_has_data(v: &Value) -> bool {
@@ -374,7 +431,8 @@ fn signals_has_data(v: &Value) -> bool {
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
     let outcomes_len = v
-        .get("outcomes")
+        .get("recent_outcomes")
+        .or_else(|| v.get("outcomes"))
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
     let pending = v
@@ -382,16 +440,47 @@ fn signals_has_data(v: &Value) -> bool {
         .or_else(|| v.get("pending"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let recent_signals_count = v
+        .get("recent_signals_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let recent_outcomes_count = v
+        .get("recent_outcomes_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let total = v
-        .get("signals")
-        .or_else(|| v.get("signals_24h"))
+        .get("signals_24h")
+        .or_else(|| v.get("signals"))
         .or_else(|| v.get("total_signals"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    recent_len > 0 || outcomes_len > 0 || pending > 0 || total > 0
+    recent_len > 0
+        || outcomes_len > 0
+        || pending > 0
+        || recent_signals_count > 0
+        || recent_outcomes_count > 0
+        || total > 0
 }
 
-fn build_tools_metrics(rows: &[ToolAccuracyRow]) -> (Value, usize) {
+fn is_health_stale(health: Option<&EvaluatorHealth>, now_ms: i64) -> bool {
+    health.is_some_and(|h| {
+        h.last_sweep_ms > 0 && now_ms.saturating_sub(h.last_sweep_ms) > SWEEP_STALE_MS
+    })
+}
+
+fn apply_stale_downgrade(status: HudStatus, badge: String, stale: bool) -> (HudStatus, String) {
+    if stale && status == HudStatus::Green {
+        (HudStatus::Slate, "STALE".to_owned())
+    } else {
+        (status, badge)
+    }
+}
+
+fn build_tools_metrics(rows: &[ToolAccuracyRow], findings: &[HudFinding]) -> (Value, usize) {
+    let blind_actions_count = findings
+        .iter()
+        .filter(|f| f.active && f.code.to_ascii_uppercase().contains("BLIND_ACTION"))
+        .count();
     let total_calls_24h: usize = rows.iter().map(|r| r.calls_24h).sum();
     let unused_tools_count = rows.iter().filter(|r| r.calls_24h == 0).count();
 
@@ -484,6 +573,7 @@ fn build_tools_metrics(rows: &[ToolAccuracyRow]) -> (Value, usize) {
             "total_calls_24h": total_calls_24h,
             "total_tools": rows.len(),
             "unused_tools_count": unused_tools_count,
+            "blind_actions_count": blind_actions_count,
             "actors": actors,
             "tools": tools,
         }),
@@ -515,10 +605,18 @@ pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
         .unwrap_or(0);
     let rt_ts = val_i64(rt, "ts_ms", 0);
     let last_sweep_ms = rt_ts.max(health_max_ts);
+    let sweep_age_ms = if last_sweep_ms > 0 {
+        now_ms.saturating_sub(last_sweep_ms)
+    } else {
+        0
+    };
+    let is_sweep_stale = last_sweep_ms > 0 && sweep_age_ms > SWEEP_STALE_MS;
+    let sweep_age_s = (sweep_age_ms / 1_000).max(0);
 
     let sweep_ms = val_f64(rt, "sweep_ms", 0.0);
-    let sweep_budget_ms = val_f64(rt, "sweep_budget_ms", DEFAULT_SWEEP_BUDGET_MS);
-    let sweep_history_ms: Vec<f64> = rt
+    let sweep_budget_ms = val_f64(rt, "sweep_budget_ms", DEFAULT_SWEEP_BUDGET_MS).max(1.0);
+    let sweep_warn_ms = sweep_budget_ms * SWEEP_WARN_RATIO;
+    let mut sweep_history_ms: Vec<f64> = rt
         .get("sweep_history_ms")
         .and_then(Value::as_array)
         .map(|arr| {
@@ -528,8 +626,13 @@ pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
                 .collect()
         })
         .unwrap_or_default();
+    if sweep_history_ms.len() > MAX_SWEEP_HISTORY {
+        let drop_n = sweep_history_ms.len() - MAX_SWEEP_HISTORY;
+        sweep_history_ms.drain(..drop_n);
+    }
     let rss_mb = val_f64(rt, "rss_mb", 0.0);
-    let rss_budget_mb = val_f64(rt, "rss_budget_mb", DEFAULT_RSS_BUDGET_MB);
+    let rss_budget_mb = val_f64(rt, "rss_budget_mb", DEFAULT_RSS_BUDGET_MB).max(1.0);
+    let rss_warn_mb = rss_budget_mb * RSS_WARN_RATIO;
     let rss_max_mb = val_f64(rt, "rss_max_mb", DEFAULT_RSS_MAX_MB);
     let uptime_s = val_u64(rt, "uptime_s", 0);
     let zero_exec_authority = val_bool(rt, "zero_exec_authority", true);
@@ -556,15 +659,26 @@ pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
             },
         )
     } else if !state.health.is_empty() {
-        (HudStatus::Green, "HEALTHY".to_owned())
+        apply_stale_downgrade(HudStatus::Green, "HEALTHY".to_owned(), is_sweep_stale)
     } else {
         (HudStatus::Slate, "IDLE".to_owned())
     };
     let mut ov_extra = Vec::new();
     for h in &state.health {
         if h.status != EvaluatorStatus::Healthy {
-            let detail = h.last_error.as_deref().unwrap_or("evaluator unhealthy");
-            ov_extra.push(format!("{}: {detail}", h.name));
+            let detail = h
+                .last_error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(match h.status {
+                    EvaluatorStatus::Unhealthy => "evaluator unhealthy",
+                    EvaluatorStatus::Degraded => "evaluator degraded",
+                    EvaluatorStatus::Healthy => "",
+                });
+            if !detail.is_empty() {
+                ov_extra.push(format!("{}: {detail}", h.name));
+            }
         }
     }
     let ov_reasons = collect_reasons(None, &all_findings, ov_extra);
@@ -625,11 +739,16 @@ pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
     let sp_findings = collect_box_findings(state, now_ms, |f| {
         evaluator_matches(&f.evaluator, "EVAL.SPATIAL", "SPATIAL")
     });
-    let (sp_status, sp_badge) = classify_brick(
+    let (sp_raw_status, sp_raw_badge) = classify_brick(
         sp_health,
         &sp_findings,
         spatial_has_data(&state.spatial_summary),
         "IDLE",
+    );
+    let (sp_status, sp_badge) = apply_stale_downgrade(
+        sp_raw_status,
+        sp_raw_badge,
+        is_sweep_stale || is_health_stale(sp_health, now_ms),
     );
     let box_spatial = HudBox {
         id: "spatial".to_owned(),
@@ -648,11 +767,16 @@ pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
     let ros_findings = collect_box_findings(state, now_ms, |f| {
         evaluator_matches(&f.evaluator, "EVAL.ROSETTA", "ROSETTA")
     });
-    let (ros_status, ros_badge) = classify_brick(
+    let (ros_raw_status, ros_raw_badge) = classify_brick(
         ros_health,
         &ros_findings,
         rosetta_has_data(&state.rosetta_summary),
         "IDLE",
+    );
+    let (ros_status, ros_badge) = apply_stale_downgrade(
+        ros_raw_status,
+        ros_raw_badge,
+        is_sweep_stale || is_health_stale(ros_health, now_ms),
     );
     let box_rosetta = HudBox {
         id: "rosetta".to_owned(),
@@ -671,11 +795,16 @@ pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
     let sig_findings = collect_box_findings(state, now_ms, |f| {
         evaluator_matches(&f.evaluator, "EVAL.SIGNALS", "SIGNALS")
     });
-    let (sig_status, sig_badge) = classify_brick(
+    let (sig_raw_status, sig_raw_badge) = classify_brick(
         sig_health,
         &sig_findings,
         signals_has_data(&state.signals_summary),
         "IDLE",
+    );
+    let (sig_status, sig_badge) = apply_stale_downgrade(
+        sig_raw_status,
+        sig_raw_badge,
+        is_sweep_stale || is_health_stale(sig_health, now_ms),
     );
     let box_signals = HudBox {
         id: "signals".to_owned(),
@@ -694,9 +823,14 @@ pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
     let llm_findings = collect_box_findings(state, now_ms, |f| {
         evaluator_matches(&f.evaluator, "EVAL.LLM_TOOLS", "LLM_TOOLS")
     });
-    let (tools_metrics, total_calls_24h) = build_tools_metrics(&state.tool_accuracy);
-    let (llm_status, llm_badge) =
+    let (tools_metrics, total_calls_24h) = build_tools_metrics(&state.tool_accuracy, &llm_findings);
+    let (llm_raw_status, llm_raw_badge) =
         classify_brick(llm_health, &llm_findings, total_calls_24h > 0, "N/A");
+    let (llm_status, llm_badge) = apply_stale_downgrade(
+        llm_raw_status,
+        llm_raw_badge,
+        is_sweep_stale || is_health_stale(llm_health, now_ms),
+    );
     let box_llm_tools = HudBox {
         id: "llm_tools".to_owned(),
         index: 5,
@@ -715,8 +849,13 @@ pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
         evaluator_matches(&f.evaluator, "EVAL.EXEC", "EXEC")
     });
     let scorecard_n = state.scorecard.as_ref().map_or(0, |s| s.n);
-    let (exec_status, exec_badge) =
+    let (exec_raw_status, exec_raw_badge) =
         classify_brick(exec_health, &exec_findings, scorecard_n > 0, "IDLE");
+    let (exec_status, exec_badge) = apply_stale_downgrade(
+        exec_raw_status,
+        exec_raw_badge,
+        is_sweep_stale || is_health_stale(exec_health, now_ms),
+    );
     let exec_metrics = json!({
         "summary": state.exec_summary,
         "scorecard": state.scorecard,
@@ -753,7 +892,11 @@ pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
     let mut sink_red = false;
     let mut sink_amber = false;
     if flood_active {
-        routing_reasons.push("Alert flood circuit breaker tripped (>10 criticals/60s)".to_owned());
+        let flood_msg = match ar.get("flood_limit_60s").and_then(Value::as_u64) {
+            Some(limit) => format!("Alert flood circuit breaker tripped (>{limit} criticals/60s)"),
+            None => "Alert flood circuit breaker tripped (60s window)".to_owned(),
+        };
+        routing_reasons.push(flood_msg);
     }
     for s in &sinks {
         let s_name = s.get("name").and_then(Value::as_str).unwrap_or("sink");
@@ -785,7 +928,7 @@ pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
     }
     routing_reasons.truncate(3);
 
-    let (routing_status, routing_badge) = if flood_active || sink_red {
+    let (routing_raw_status, routing_raw_badge) = if flood_active || sink_red {
         (HudStatus::Red, "BROKEN".to_owned())
     } else if sink_amber || almanac_halted {
         (HudStatus::Amber, "WARN".to_owned())
@@ -794,6 +937,8 @@ pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
     } else {
         (HudStatus::Green, "HEALTHY".to_owned())
     };
+    let (routing_status, routing_badge) =
+        apply_stale_downgrade(routing_raw_status, routing_raw_badge, is_sweep_stale);
     let box_routing = HudBox {
         id: "routing".to_owned(),
         index: 7,
@@ -808,36 +953,42 @@ pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
 
     // ── Box 8: Engine & Runtime Health ────────────────────────────────────────
     let mut rt_reasons = Vec::new();
-    let (rt_status, rt_badge) =
-        if sweep_ms > DEFAULT_SWEEP_BUDGET_MS || rss_mb > DEFAULT_RSS_BUDGET_MB {
-            if sweep_ms > DEFAULT_SWEEP_BUDGET_MS {
-                rt_reasons.push(format!(
-                    "Sweep latency {sweep_ms:.1} ms exceeds {DEFAULT_SWEEP_BUDGET_MS:.0} ms budget"
-                ));
-            }
-            if rss_mb > DEFAULT_RSS_BUDGET_MB {
-                rt_reasons.push(format!(
-                    "Daemon RSS {rss_mb:.1} MB exceeds {DEFAULT_RSS_BUDGET_MB:.0} MB budget"
-                ));
-            }
-            (HudStatus::Red, "BROKEN".to_owned())
-        } else if sweep_ms > WARN_SWEEP_MS || rss_mb > WARN_RSS_MB {
-            if sweep_ms > WARN_SWEEP_MS {
-                rt_reasons.push(format!(
-                "Sweep latency {sweep_ms:.1} ms approaching {DEFAULT_SWEEP_BUDGET_MS:.0} ms budget"
-            ));
-            }
-            if rss_mb > WARN_RSS_MB {
-                rt_reasons.push(format!(
-                    "Daemon RSS {rss_mb:.1} MB approaching {DEFAULT_RSS_BUDGET_MB:.0} MB budget"
-                ));
-            }
-            (HudStatus::Amber, "WARN".to_owned())
-        } else if last_sweep_ms == 0 {
-            (HudStatus::Slate, "IDLE".to_owned())
-        } else {
-            (HudStatus::Green, "HEALTHY".to_owned())
-        };
+    if is_sweep_stale {
+        rt_reasons.push(format!("No sweep for {sweep_age_s}s > 30s"));
+    }
+    let over_budget = sweep_ms > sweep_budget_ms || rss_mb > rss_budget_mb;
+    let warn_budget = sweep_ms > sweep_warn_ms || rss_mb > rss_warn_mb;
+    if sweep_ms > sweep_budget_ms {
+        rt_reasons.push(format!(
+            "Sweep latency {sweep_ms:.1} ms exceeds {sweep_budget_ms:.0} ms budget"
+        ));
+    } else if sweep_ms > sweep_warn_ms {
+        rt_reasons.push(format!(
+            "Sweep latency {sweep_ms:.1} ms approaching {sweep_budget_ms:.0} ms budget"
+        ));
+    }
+    if rss_mb > rss_budget_mb {
+        rt_reasons.push(format!(
+            "Daemon RSS {rss_mb:.1} MB exceeds {rss_budget_mb:.0} MB budget"
+        ));
+    } else if rss_mb > rss_warn_mb {
+        rt_reasons.push(format!(
+            "Daemon RSS {rss_mb:.1} MB approaching {rss_budget_mb:.0} MB budget"
+        ));
+    }
+    rt_reasons.truncate(3);
+
+    let (rt_status, rt_badge) = if is_sweep_stale {
+        (HudStatus::Red, "STALE".to_owned())
+    } else if over_budget {
+        (HudStatus::Red, "BROKEN".to_owned())
+    } else if warn_budget {
+        (HudStatus::Amber, "WARN".to_owned())
+    } else if last_sweep_ms == 0 {
+        (HudStatus::Slate, "IDLE".to_owned())
+    } else {
+        (HudStatus::Green, "HEALTHY".to_owned())
+    };
     let box_runtime = HudBox {
         id: "runtime".to_owned(),
         index: 8,
@@ -855,6 +1006,8 @@ pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
             "rss_max_mb": rss_max_mb,
             "uptime_s": uptime_s,
             "last_sweep_ms": last_sweep_ms,
+            "sweep_age_s": sweep_age_s,
+            "stale": is_sweep_stale,
             "zero_exec_authority": zero_exec_authority,
             "version": rt.get("version").and_then(Value::as_str).unwrap_or(env!("CARGO_PKG_VERSION")),
             "git_sha": rt.get("git_sha").and_then(Value::as_str).unwrap_or(""),
@@ -883,7 +1036,9 @@ pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
         .filter(|b| b.status == HudStatus::Green)
         .count();
 
-    let (overall_status, verdict_label) = if broken_count > 0 {
+    let (overall_status, verdict_label) = if is_sweep_stale {
+        (HudStatus::Red, "STALE — SWEEP STOPPED".to_owned())
+    } else if broken_count > 0 {
         (
             HudStatus::Red,
             format!("{broken_count} BROKEN — ACTION NEEDED"),
@@ -1077,6 +1232,11 @@ html, body {
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
   padding: 12px 16px 20px;
+  transition: opacity 0.2s ease, filter 0.2s ease;
+}
+.hud-grid.disconnected {
+  opacity: 0.45;
+  filter: grayscale(0.35);
 }
 @media (max-width: 1439px) {
   .hud-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -1417,7 +1577,10 @@ html, body {
   "use strict";
   const POLL_MS = 5000;
   let paused = false;
+  let isDisconnected = false;
   let latestSnap = null;
+  let snapReceivedLocalMs = 0;
+  let snapServerAgeMs = 0;
   let openBoxId = null;
 
   const verdictPill = document.getElementById("verdict-pill");
@@ -1497,6 +1660,24 @@ html, body {
     return tbl;
   }
 
+  function finiteNum(v) {
+    return typeof v === "number" && Number.isFinite(v) ? v : null;
+  }
+
+  function medianOf(arr) {
+    const nums = arr.filter((x) => typeof x === "number" && Number.isFinite(x)).sort((a, b) => a - b);
+    if (nums.length === 0) return null;
+    const mid = Math.floor(nums.length / 2);
+    return nums.length % 2 === 1 ? nums[mid] : (nums[mid - 1] + nums[mid]) / 2;
+  }
+
+  function fmtMfeMae(mfe, mae) {
+    if (mfe === null && mae === null) return "N/A";
+    const a = mfe !== null ? (mfe >= 0 ? "+" : "") + fmtNum(mfe, 1) : "N/A";
+    const b = mae !== null ? fmtNum(mae, 1) : "N/A";
+    return a + " / " + b;
+  }
+
   function updateClock() {
     const now = new Date();
     const hh = String(now.getUTCHours()).padStart(2, "0");
@@ -1504,10 +1685,19 @@ html, body {
     const ss = String(now.getUTCSeconds()).padStart(2, "0");
     utcClock.textContent = hh + ":" + mm + ":" + ss + " UTC";
 
+    if (isDisconnected) {
+      freshnessChip.className = "chip chip-red";
+      freshnessChip.textContent = "DISCONNECTED";
+      return;
+    }
+
     if (latestSnap && latestSnap.last_sweep_ms > 0) {
-      const ageSec = Math.max(0, Math.floor((Date.now() - latestSnap.last_sweep_ms) / 1000));
-      freshnessChip.textContent = (paused ? "PAUSED" : "LIVE") + " \u2022 " + ageSec + "s ago";
-      freshnessChip.className = "chip " + (ageSec > 30 ? "chip-red" : paused ? "chip-amber" : "chip-green");
+      const elapsedSinceRxMs = Math.max(0, Date.now() - snapReceivedLocalMs);
+      const ageSec = Math.max(0, Math.floor((snapServerAgeMs + elapsedSinceRxMs) / 1000));
+      const isStale = ageSec > 30;
+      const chipLabel = isStale ? "STALE" : (paused ? "PAUSED" : "LIVE");
+      freshnessChip.textContent = chipLabel + " \u2022 " + ageSec + "s ago";
+      freshnessChip.className = "chip " + (isStale ? "chip-red" : paused ? "chip-amber" : "chip-green");
     }
   }
 
@@ -1609,37 +1799,171 @@ html, body {
     }
 
     if (box.id === "rosetta") {
-      const syms = Array.isArray(m.symbols) ? m.symbols : [];
-      if (syms.length > 0) {
-        const rows = syms.slice(0, 4).map((s) => [
-          s.symbol || "?",
-          s.delta_dir || s.delta || "--",
-          s.ladder_state || s.ladder || "--",
-          fmtNum(s.flip_lag_pts, 1) + "pt/" + (s.flip_lag_bars !== undefined ? s.flip_lag_bars + "b" : "--"),
-        ]);
-        body.appendChild(makeTable(["Sym", "Delta", "Ladder", "FlipLag"], rows));
-      } else {
-        body.appendChild(el("div", "muted-note", "Zones: " + (m.zones !== undefined ? m.zones : 0)));
+      let syms = [];
+      if (Array.isArray(m.symbols)) {
+        syms = m.symbols;
+      } else if (m.symbols && typeof m.symbols === "object") {
+        syms = Object.keys(m.symbols).map((symKey) => {
+          const v = m.symbols[symKey];
+          return Object.assign({ symbol: symKey }, v && typeof v === "object" ? v : {});
+        });
       }
+
+      let zonesTotal = finiteNum(m.zones);
+      let computedZones = 0;
+      let brierSum = 0;
+      let brierN = 0;
+      let roleRight = 0;
+      let roleResolved = 0;
+      let rolePctSum = 0;
+      let rolePctCount = 0;
+      let maxPending = null;
+      let anySymData = false;
+
+      const tableRows = [];
+      syms.forEach((s) => {
+        const snapObj = s.latest_snapshot && typeof s.latest_snapshot === "object" ? s.latest_snapshot : null;
+        const bufSnaps = finiteNum(s.buffered_snapshots) || 0;
+        const zc = finiteNum(s.zone_count) !== null ? s.zone_count : (snapObj && finiteNum(snapObj.zone_count) !== null ? snapObj.zone_count : 0);
+        computedZones += zc;
+
+        const deltaRaw = s.delta_dir !== undefined && s.delta_dir !== null
+          ? s.delta_dir
+          : (s.delta !== undefined && s.delta !== null ? s.delta : (snapObj ? snapObj.delta_dir : null));
+        const deltaStr = typeof deltaRaw === "number" && Number.isFinite(deltaRaw)
+          ? (deltaRaw > 0 ? "+1" : deltaRaw < 0 ? "-1" : "0")
+          : (deltaRaw !== null && deltaRaw !== undefined && String(deltaRaw).trim() !== "" ? String(deltaRaw) : "--");
+        const ladderRaw = s.ladder_state || s.ladder || (snapObj && snapObj.ladder_state) || "";
+        const ladderStr = String(ladderRaw).trim() !== "" ? String(ladderRaw) : "--";
+
+        const flipPts = finiteNum(s.flip_lag_pts);
+        let flipBars = finiteNum(s.flip_lag_bars);
+        if (flipBars === null && s.zone_polarity_lags && typeof s.zone_polarity_lags === "object") {
+          const lagVals = Object.values(s.zone_polarity_lags).filter((x) => typeof x === "number" && Number.isFinite(x));
+          if (lagVals.length > 0) flipBars = Math.max(...lagVals);
+        }
+        let flipCell = "N/A";
+        if (flipPts !== null && flipBars !== null) {
+          flipCell = fmtNum(flipPts, 1) + "pt/" + Math.round(flipBars) + "b";
+        } else if (flipPts !== null) {
+          flipCell = fmtNum(flipPts, 1) + "pt";
+        } else if (flipBars !== null) {
+          flipCell = Math.round(flipBars) + "b";
+        }
+
+        if (bufSnaps > 0 || snapObj !== null || zc > 0 || deltaStr !== "--" || ladderStr !== "--") {
+          anySymData = true;
+          tableRows.push([s.symbol || "?", deltaStr, ladderStr, flipCell]);
+        }
+
+        if (s.journey_brier && typeof s.journey_brier === "object") {
+          const b = finiteNum(s.journey_brier.brier);
+          const n = finiteNum(s.journey_brier.n);
+          if (b !== null && n !== null && n > 0) {
+            brierSum += b * n;
+            brierN += n;
+          }
+        } else if (finiteNum(s.journey_brier) !== null) {
+          brierSum += s.journey_brier;
+          brierN += 1;
+        }
+
+        if (s.role_accuracy && typeof s.role_accuracy === "object") {
+          const r = finiteNum(s.role_accuracy.right) !== null ? s.role_accuracy.right : finiteNum(s.role_accuracy.correct);
+          const res = finiteNum(s.role_accuracy.resolved) !== null ? s.role_accuracy.resolved : finiteNum(s.role_accuracy.total);
+          if (r !== null && res !== null && res > 0) {
+            roleRight += r;
+            roleResolved += res;
+          } else {
+            const pct = finiteNum(s.role_accuracy.accuracy_pct) !== null ? s.role_accuracy.accuracy_pct : finiteNum(s.role_accuracy.pct);
+            if (pct !== null) {
+              rolePctSum += pct;
+              rolePctCount += 1;
+            }
+          }
+        }
+
+        const mp = finiteNum(s.max_pending_role_bars);
+        if (mp !== null) {
+          maxPending = maxPending === null ? mp : Math.max(maxPending, mp);
+        }
+      });
+
+      if (tableRows.length > 0) {
+        body.appendChild(makeTable(["Sym", "Delta", "Ladder", "FlipLag"], tableRows.slice(0, 4)));
+      } else {
+        const displayZones = zonesTotal !== null ? zonesTotal : computedZones;
+        body.appendChild(el("div", "muted-note", anySymData || displayZones > 0 ? "Zones: " + displayZones : "No Rosetta snapshots loaded."));
+      }
+
+      const brierVal = finiteNum(m.brier_score) !== null ? m.brier_score : (brierN > 0 ? brierSum / brierN : null);
+      const roleAccVal = finiteNum(m.role_accuracy_pct) !== null
+        ? m.role_accuracy_pct
+        : (roleResolved > 0 ? (roleRight / roleResolved) * 100.0 : (rolePctCount > 0 ? rolePctSum / rolePctCount : null));
+      const pendingBarsVal = finiteNum(m.max_pending_role_bars) !== null ? m.max_pending_role_bars : maxPending;
+
       const kvs = el("div", "kv-grid cols-3");
-      kvs.appendChild(kv("Brier", fmtNum(m.brier_score, 3), typeof m.brier_score !== "number"));
-      kvs.appendChild(kv("Role Acc", fmtOptPct(m.role_accuracy_pct, 1), typeof m.role_accuracy_pct !== "number"));
-      kvs.appendChild(kv("Pending Bars", m.max_pending_role_bars !== undefined ? String(m.max_pending_role_bars) : "--"));
+      kvs.appendChild(kv("Brier", brierVal !== null ? fmtNum(brierVal, 3) : "N/A", brierVal === null));
+      kvs.appendChild(kv("Role Acc", roleAccVal !== null ? fmtOptPct(roleAccVal, 1) : "N/A", roleAccVal === null));
+      kvs.appendChild(kv("Pending Bars", pendingBarsVal !== null ? String(Math.round(pendingBarsVal)) : "N/A", pendingBarsVal === null));
       body.appendChild(kvs);
       return body;
     }
 
     if (box.id === "signals") {
-      const kvs = el("div", "kv-grid cols-3");
-      const total = m.signals_24h !== undefined ? m.signals_24h : m.signals !== undefined ? m.signals : 0;
-      const pending = m.pending_count !== undefined ? m.pending_count : m.pending !== undefined ? m.pending : 0;
-      kvs.appendChild(kv("Signals 24h", String(total)));
-      kvs.appendChild(kv("Pending", String(pending)));
-      kvs.appendChild(kv("MFE 60m", fmtNum(m.median_mfe_60m_pts, 1), typeof m.median_mfe_60m_pts !== "number"));
-      body.appendChild(kvs);
-      const recent = Array.isArray(m.recent_signals) ? m.recent_signals : [];
+      const recent = Array.isArray(m.recent_signals) ? m.recent_signals : (Array.isArray(m.recent) ? m.recent : []);
+      const outcomes = Array.isArray(m.recent_outcomes) ? m.recent_outcomes : (Array.isArray(m.outcomes) ? m.outcomes : []);
+
+      let totalSig = finiteNum(m.signals_24h);
+      if (totalSig === null) totalSig = finiteNum(m.signals);
+      if (totalSig === null) totalSig = finiteNum(m.recent_signals_count);
+      if (totalSig === null && Array.isArray(m.recent_signals)) totalSig = m.recent_signals.length;
+      let pendingSig = finiteNum(m.pending_count);
+      if (pendingSig === null) pendingSig = finiteNum(m.pending);
+
+      const sigFindings = Array.isArray(box.findings) ? box.findings : [];
+      const hasSigData = box.status !== "SLATE" || totalSig !== null || pendingSig !== null || outcomes.length > 0 || recent.length > 0;
+      const checkSigPill = (label, tokens, overrideCount) => {
+        const matched = sigFindings.filter((f) => {
+          if (!f.active) return false;
+          const c = String(f.code || "").toUpperCase();
+          return tokens.some((t) => c.includes(t));
+        });
+        const ov = finiteNum(overrideCount);
+        const cnt = ov !== null ? Math.round(ov) : matched.length;
+        const hasCrit = matched.some((f) => f.severity === "Critical");
+        if (cnt > 0) {
+          return el("span", "mini-pill " + (hasCrit || ov > 0 ? "st-RED" : "st-AMBER"), label + ": " + cnt);
+        }
+        return el("span", "mini-pill " + (hasSigData ? "st-GREEN" : "st-SLATE"), label + (hasSigData ? ": OK" : ": --"));
+      };
+
+      const checkRow = el("div", "pill-row");
+      checkRow.appendChild(checkSigPill("Px Off-Mkt", ["OFF_MARKET", "OFF_MKT"], m.px_off_market_active));
+      checkRow.appendChild(checkSigPill("Indicator", ["INDICATOR"], m.indicator_mismatch_active));
+      checkRow.appendChild(checkSigPill("Wall Clear", ["WALL_OBSTRUCTED", "WALL"], m.wall_obstructed_active));
+      body.appendChild(checkRow);
+
+      const topKvs = el("div", "kv-grid");
+      topKvs.appendChild(kv("Signals 24h", totalSig !== null ? String(Math.round(totalSig)) : "N/A", totalSig === null));
+      topKvs.appendChild(kv("Pending", pendingSig !== null ? String(Math.round(pendingSig)) : "N/A", pendingSig === null));
+      body.appendChild(topKvs);
+
+      const mfe15 = finiteNum(m.median_mfe_15m_pts) !== null ? m.median_mfe_15m_pts : medianOf(outcomes.map((o) => finiteNum(o && o.mfe_15m_pts)));
+      const mae15 = finiteNum(m.median_mae_15m_pts) !== null ? m.median_mae_15m_pts : medianOf(outcomes.map((o) => finiteNum(o && o.mae_15m_pts)));
+      const mfe60 = finiteNum(m.median_mfe_60m_pts) !== null ? m.median_mfe_60m_pts : medianOf(outcomes.map((o) => finiteNum(o && o.mfe_60m_pts)));
+      const mae60 = finiteNum(m.median_mae_60m_pts) !== null ? m.median_mae_60m_pts : medianOf(outcomes.map((o) => finiteNum(o && o.mae_60m_pts)));
+      const mfe90 = finiteNum(m.median_mfe_90m_pts) !== null ? m.median_mfe_90m_pts : medianOf(outcomes.map((o) => finiteNum(o && o.mfe_90m_pts)));
+      const mae90 = finiteNum(m.median_mae_90m_pts) !== null ? m.median_mae_90m_pts : medianOf(outcomes.map((o) => finiteNum(o && o.mae_90m_pts)));
+
+      const hKvs = el("div", "kv-grid cols-3");
+      hKvs.appendChild(kv("+15m MFE/MAE", fmtMfeMae(mfe15, mae15), mfe15 === null && mae15 === null));
+      hKvs.appendChild(kv("+60m MFE/MAE", fmtMfeMae(mfe60, mae60), mfe60 === null && mae60 === null));
+      hKvs.appendChild(kv("+90m MFE/MAE", fmtMfeMae(mfe90, mae90), mfe90 === null && mae90 === null));
+      body.appendChild(hKvs);
+
       if (recent.length > 0) {
-        const rows = recent.slice(0, 4).map((sig) => [
+        const rows = recent.slice(0, 3).map((sig) => [
           sig.family || "--",
           sig.symbol || "--",
           sig.tf || "--",
@@ -1654,6 +1978,13 @@ html, body {
 
     if (box.id === "llm_tools") {
       const actors = Array.isArray(m.actors) ? m.actors : [];
+      const activeBlind = (box.findings || []).filter((f) => f.active && String(f.code || "").toUpperCase().includes("BLIND_ACTION")).length;
+      const blindCount = finiteNum(m.blind_actions_count) !== null ? Math.round(m.blind_actions_count) : activeBlind;
+      const blindRow = el("div", "pill-row");
+      const blindCls = blindCount > 0 ? "st-RED" : ((m.total_calls_24h || 0) > 0 ? "st-GREEN" : "st-SLATE");
+      blindRow.appendChild(el("span", "mini-pill " + blindCls, "Blind Actions: " + blindCount));
+      body.appendChild(blindRow);
+
       const kvs = el("div", "kv-grid cols-3");
       kvs.appendChild(kv("Calls 24h", String(m.total_calls_24h || 0)));
       kvs.appendChild(kv("Tools", String(m.total_tools || 0)));
@@ -1661,8 +1992,16 @@ html, body {
       body.appendChild(kvs);
       if (actors.length > 0) {
         const rows = actors.slice(0, 4).map((a) => {
-          const accText = fmtOptPct(a.accuracy_pct, 1);
-          const accPill = el("span", "mini-pill " + (accText === "N/A" ? "st-SLATE" : "st-GREEN"), accText);
+          const accNum = finiteNum(a.accuracy_pct);
+          const accText = fmtOptPct(accNum, 1);
+          const accCls = accNum === null
+            ? "st-SLATE"
+            : accNum < 70
+              ? "st-RED"
+              : accNum < 90
+                ? "st-AMBER"
+                : "st-GREEN";
+          const accPill = el("span", "mini-pill " + accCls, accText);
           return [
             a.actor || "?",
             String(a.calls_24h || 0),
@@ -1681,22 +2020,42 @@ html, body {
     if (box.id === "exec") {
       const sum = m.summary && typeof m.summary === "object" ? m.summary : {};
       const sc = m.scorecard && typeof m.scorecard === "object" ? m.scorecard : null;
+      const execFindings = Array.isArray(box.findings) ? box.findings : [];
+      const hasExec = (sc && sc.n > 0) || Object.keys(sum).length > 0;
+      const countActiveCode = (token) => execFindings.filter((f) => f.active && String(f.code || "").toUpperCase().includes(token)).length;
+
       const pr = el("div", "pill-row");
       pr.appendChild(el("span", "mini-pill st-SLATE", m.manual_excluded !== false ? "Manual excluded" : "Manual included"));
-      const sh = sum.self_hedge_active || 0;
-      const sz = sum.same_zone_stack_active || 0;
-      pr.appendChild(el("span", "mini-pill " + (sh > 0 ? "st-RED" : "st-GREEN"), "Hedge:" + sh));
-      pr.appendChild(el("span", "mini-pill " + (sz > 0 ? "st-AMBER" : "st-GREEN"), "Stack:" + sz));
+      const sh = finiteNum(sum.self_hedge_active) !== null ? Math.round(sum.self_hedge_active) : countActiveCode("SELF_HEDGE");
+      const sz = finiteNum(sum.same_zone_stack_active) !== null ? Math.round(sum.same_zone_stack_active) : countActiveCode("ZONE_STACK");
+      const slip = finiteNum(sum.slippage_critical_active) !== null ? Math.round(sum.slippage_critical_active) : countActiveCode("SLIPPAGE");
+      const bleed = finiteNum(sum.family_bleed_active) !== null ? Math.round(sum.family_bleed_active) : countActiveCode("FAMILY_BLEED");
+      const bleedCrit = execFindings.some((f) => f.active && f.severity === "Critical" && String(f.code || "").toUpperCase().includes("BLEED"));
+
+      const zeroCls = hasExec ? "st-GREEN" : "st-SLATE";
+      pr.appendChild(el("span", "mini-pill " + (sh > 0 ? "st-RED" : zeroCls), "Self-Hedge:" + sh));
+      pr.appendChild(el("span", "mini-pill " + (sz > 0 ? "st-AMBER" : zeroCls), "Zone Stack:" + sz));
+      pr.appendChild(el("span", "mini-pill " + (slip > 0 ? "st-RED" : zeroCls), "Slippage:" + slip));
+      pr.appendChild(el("span", "mini-pill " + (bleed > 0 ? (bleedCrit ? "st-RED" : "st-AMBER") : zeroCls), "Family Bleed:" + bleed));
       body.appendChild(pr);
 
+      const hasTrades = Boolean(sc && sc.n > 0);
       const kvs = el("div", "kv-grid cols-3");
       kvs.appendChild(kv("Trades", sc ? String(sc.n) : "0"));
-      kvs.appendChild(kv("Win Rate", sc && sc.n > 0 ? fmtNum(sc.win_rate * 100, 1) + "%" : "N/A", !sc || sc.n === 0));
-      kvs.appendChild(kv("Exp pts", sc && sc.n > 0 ? fmtNum(sc.expectancy_pts, 1) : "N/A", !sc || sc.n === 0));
-      kvs.appendChild(kv("PF / DSR", sc && sc.n > 0 ? fmtNum(sc.profit_factor, 2) + "/" + fmtNum(sc.dsr, 2) : "N/A", !sc || sc.n === 0));
-      kvs.appendChild(kv("MFE Cap", sc && sc.n > 0 ? fmtNum(sc.mfe_capture_ratio * 100, 0) + "%" : "N/A", !sc || sc.n === 0));
-      kvs.appendChild(kv("p-val", sc && sc.n > 0 ? fmtNum(sc.bootstrap_p_val, 3) : "N/A", !sc || sc.n === 0));
+      kvs.appendChild(kv("Win Rate", hasTrades ? fmtNum(sc.win_rate * 100, 1) + "%" : "N/A", !hasTrades));
+      kvs.appendChild(kv("Exp pts", hasTrades ? fmtNum(sc.expectancy_pts, 1) : "N/A", !hasTrades));
+      kvs.appendChild(kv("PF / DSR", hasTrades ? fmtNum(sc.profit_factor, 2) + "/" + fmtNum(sc.dsr, 2) : "N/A", !hasTrades));
+      kvs.appendChild(kv("MFE Cap", hasTrades ? fmtNum(sc.mfe_capture_ratio * 100, 0) + "%" : "N/A", !hasTrades));
+      kvs.appendChild(kv("Max DD", hasTrades ? fmtNum(sc.max_dd_pts, 1) + "pt" : "N/A", !hasTrades));
       body.appendChild(kvs);
+
+      const ciText = hasTrades && Array.isArray(sc.bootstrap_ci_95) && sc.bootstrap_ci_95.length === 2
+        ? "[" + fmtNum(sc.bootstrap_ci_95[0], 1) + ", " + fmtNum(sc.bootstrap_ci_95[1], 1) + "]"
+        : "N/A";
+      const kvs2 = el("div", "kv-grid");
+      kvs2.appendChild(kv("Bootstrap 95% CI", ciText, ciText === "N/A"));
+      kvs2.appendChild(kv("Bootstrap p-val", hasTrades ? fmtNum(sc.bootstrap_p_val, 3) : "N/A", !hasTrades));
+      body.appendChild(kvs2);
 
       const cf = sum.counterfactual && typeof sum.counterfactual === "object" ? sum.counterfactual : null;
       if (cf) {
@@ -1710,6 +2069,19 @@ html, body {
     if (box.id === "routing") {
       const sinks = Array.isArray(m.sinks) ? m.sinks : [];
       const sessions = Array.isArray(m.sessions) ? m.sessions : [];
+      const guardRow = el("div", "pill-row");
+      if (m.almanac_halted === true) {
+        guardRow.appendChild(el("span", "mini-pill st-AMBER", "Almanac: HALTED"));
+      } else if (m.almanac_halted === false || sinks.length > 0 || sessions.length > 0) {
+        guardRow.appendChild(el("span", "mini-pill st-GREEN", "Almanac: CLEAR"));
+      } else {
+        guardRow.appendChild(el("span", "mini-pill st-SLATE", "Almanac: --"));
+      }
+      if (m.flood_active === true) {
+        guardRow.appendChild(el("span", "mini-pill st-RED", "Flood: TRIPPED"));
+      }
+      body.appendChild(guardRow);
+
       if (sinks.length > 0) {
         const sp = el("div", "pill-row");
         sinks.forEach((s) => {
@@ -1742,12 +2114,14 @@ html, body {
     }
 
     if (box.id === "runtime") {
-      const sweepPct = Math.min(100, Math.max(0, (snap.sweep_ms / Math.max(snap.sweep_budget_ms, 1)) * 100));
-      const sweepSt = snap.sweep_ms > 50 ? "st-RED" : snap.sweep_ms > 35 ? "st-AMBER" : snap.last_sweep_ms === 0 ? "st-SLATE" : "st-GREEN";
+      const swBudget = Math.max(finiteNum(snap.sweep_budget_ms) || 50, 1);
+      const swWarn = swBudget * 0.70;
+      const sweepPct = Math.min(100, Math.max(0, (snap.sweep_ms / swBudget) * 100));
+      const sweepSt = snap.sweep_ms > swBudget ? "st-RED" : snap.sweep_ms > swWarn ? "st-AMBER" : snap.last_sweep_ms === 0 ? "st-SLATE" : "st-GREEN";
       const m1 = el("div", "meter-wrap");
       const h1 = el("div", "meter-head");
       h1.appendChild(el("span", "", "Sweep Latency"));
-      h1.appendChild(el("span", "", fmtNum(snap.sweep_ms, 1) + " / " + fmtNum(snap.sweep_budget_ms, 0) + " ms"));
+      h1.appendChild(el("span", "", fmtNum(snap.sweep_ms, 1) + " / " + fmtNum(swBudget, 0) + " ms"));
       m1.appendChild(h1);
       const t1 = el("div", "meter-track");
       const f1 = el("div", "meter-fill " + sweepSt);
@@ -1756,14 +2130,16 @@ html, body {
       m1.appendChild(t1);
       body.appendChild(m1);
 
-      body.appendChild(renderSparkline(snap.sweep_history_ms, snap.sweep_budget_ms));
+      body.appendChild(renderSparkline(snap.sweep_history_ms, swBudget));
 
-      const rssPct = Math.min(100, Math.max(0, (snap.rss_mb / Math.max(snap.rss_budget_mb, 1)) * 100));
-      const rssSt = snap.rss_mb > 150 ? "st-RED" : snap.rss_mb > 120 ? "st-AMBER" : snap.last_sweep_ms === 0 ? "st-SLATE" : "st-GREEN";
+      const rssBudget = Math.max(finiteNum(snap.rss_budget_mb) || 150, 1);
+      const rssWarn = rssBudget * 0.80;
+      const rssPct = Math.min(100, Math.max(0, (snap.rss_mb / rssBudget) * 100));
+      const rssSt = snap.rss_mb > rssBudget ? "st-RED" : snap.rss_mb > rssWarn ? "st-AMBER" : snap.last_sweep_ms === 0 ? "st-SLATE" : "st-GREEN";
       const m2 = el("div", "meter-wrap");
       const h2 = el("div", "meter-head");
       h2.appendChild(el("span", "", "Daemon RAM (max " + fmtNum(snap.rss_max_mb, 0) + " MB)"));
-      h2.appendChild(el("span", "", fmtNum(snap.rss_mb, 1) + " / " + fmtNum(snap.rss_budget_mb, 0) + " MB"));
+      h2.appendChild(el("span", "", fmtNum(snap.rss_mb, 1) + " / " + fmtNum(rssBudget, 0) + " MB"));
       m2.appendChild(h2);
       const t2 = el("div", "meter-track");
       const f2 = el("div", "meter-fill " + rssSt);
@@ -1773,7 +2149,7 @@ html, body {
       body.appendChild(m2);
 
       const footPills = el("div", "pill-row");
-      footPills.appendChild(el("span", "mini-pill st-GREEN", snap.zero_exec_authority ? "ZERO EXEC / KILL AUTHORITY" : "EXEC ENABLED"));
+      footPills.appendChild(el("span", "mini-pill " + (snap.zero_exec_authority ? "st-GREEN" : "st-RED"), snap.zero_exec_authority ? "ZERO EXEC / KILL AUTHORITY" : "EXEC ENABLED"));
       footPills.appendChild(el("span", "mini-pill st-SLATE", "UP " + fmtAge(snap.uptime_s)));
       body.appendChild(footPills);
 
@@ -1819,7 +2195,7 @@ html, body {
           : "finding-card";
         const card = el("div", cardCls);
         const meta = el("div", "finding-meta");
-        meta.appendChild(el("span", "mini-pill " + (f.active ? (f.severity === "Critical" ? "st-RED" : "st-AMBER") : "st-SLATE"), f.active ? "ACTIVE" : "RESOLVED/24H"));
+        meta.appendChild(el("span", "mini-pill " + (f.active ? (f.severity === "Critical" ? "st-RED" : "st-AMBER") : "st-SLATE"), f.active ? "ACTIVE" : "24H HISTORY"));
         meta.appendChild(el("span", "mini-pill st-SLATE", f.severity));
         meta.appendChild(el("span", "mini-pill st-SLATE", f.code));
         if (f.symbol) meta.appendChild(el("span", "mini-pill st-SLATE", f.symbol));
@@ -1863,15 +2239,25 @@ html, body {
 
   function renderSnapshot(snap) {
     latestSnap = snap;
+    isDisconnected = false;
+    hudGrid.classList.remove("disconnected");
+    snapReceivedLocalMs = Date.now();
+    snapServerAgeMs = (typeof snap.ts_ms === "number" && typeof snap.last_sweep_ms === "number" && snap.last_sweep_ms > 0)
+      ? Math.max(0, snap.ts_ms - snap.last_sweep_ms)
+      : 0;
 
     verdictPill.textContent = snap.verdict_label || "UNKNOWN";
     verdictPill.className = "verdict-pill " + statusClass(snap.overall_status);
 
-    sweepChip.textContent = "SWEEP " + fmtNum(snap.sweep_ms, 1) + " ms / " + fmtNum(snap.sweep_budget_ms, 0) + " ms";
-    sweepChip.className = "chip " + (snap.sweep_ms > 50 ? "chip-red" : snap.sweep_ms > 35 ? "chip-amber" : snap.last_sweep_ms > 0 ? "chip-green" : "");
+    const swBudget = Math.max(finiteNum(snap.sweep_budget_ms) || 50, 1);
+    const swWarn = swBudget * 0.70;
+    sweepChip.textContent = "SWEEP " + fmtNum(snap.sweep_ms, 1) + " ms / " + fmtNum(swBudget, 0) + " ms";
+    sweepChip.className = "chip " + (snap.sweep_ms > swBudget ? "chip-red" : snap.sweep_ms > swWarn ? "chip-amber" : snap.last_sweep_ms > 0 ? "chip-green" : "");
 
-    rssChip.textContent = "RAM " + fmtNum(snap.rss_mb, 1) + " MB / " + fmtNum(snap.rss_budget_mb, 0) + " MB";
-    rssChip.className = "chip " + (snap.rss_mb > 150 ? "chip-red" : snap.rss_mb > 120 ? "chip-amber" : snap.last_sweep_ms > 0 ? "chip-green" : "");
+    const rssBudget = Math.max(finiteNum(snap.rss_budget_mb) || 150, 1);
+    const rssWarn = rssBudget * 0.80;
+    rssChip.textContent = "RAM " + fmtNum(snap.rss_mb, 1) + " MB / " + fmtNum(rssBudget, 0) + " MB";
+    rssChip.className = "chip " + (snap.rss_mb > rssBudget ? "chip-red" : snap.rss_mb > rssWarn ? "chip-amber" : snap.last_sweep_ms > 0 ? "chip-green" : "");
 
     updateClock();
 
@@ -1935,10 +2321,14 @@ html, body {
       errorBanner.textContent = "";
       renderSnapshot(snap);
     } catch (err) {
+      isDisconnected = true;
       errorBanner.textContent = "HUD telemetry disconnected: " + (err && err.message ? err.message : "fetch failed") + " (retrying every 5s)";
       errorBanner.classList.add("visible");
+      verdictPill.textContent = "DISCONNECTED";
+      verdictPill.className = "verdict-pill st-RED";
       freshnessChip.className = "chip chip-red";
       freshnessChip.textContent = "DISCONNECTED";
+      hudGrid.classList.add("disconnected");
     }
   }
 

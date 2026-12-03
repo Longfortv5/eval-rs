@@ -268,12 +268,16 @@ fn test_rosetta_lag_histogram_scales_sub_one_point_distributions() {
 
 #[tokio::test]
 async fn test_hud_routes_return_200_with_security_headers_and_zero_external_assets() {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_millis() as i64;
     let state = Arc::new(RwLock::new(ReportState {
         health: vec![
             EvaluatorHealth {
                 name: "EVAL.SPATIAL".to_owned(),
                 status: EvaluatorStatus::Healthy,
-                last_sweep_ms: 1_700_000_000_000,
+                last_sweep_ms: now_ms,
                 sweep_latency_ms: 4.1,
                 active_findings: 0,
                 last_error: None,
@@ -281,7 +285,7 @@ async fn test_hud_routes_return_200_with_security_headers_and_zero_external_asse
             EvaluatorHealth {
                 name: "EVAL.ROSETTA".to_owned(),
                 status: EvaluatorStatus::Healthy,
-                last_sweep_ms: 1_700_000_000_000,
+                last_sweep_ms: now_ms,
                 sweep_latency_ms: 3.2,
                 active_findings: 0,
                 last_error: None,
@@ -308,7 +312,7 @@ async fn test_hud_routes_return_200_with_security_headers_and_zero_external_asse
             "flood_active": false
         }),
         runtime_summary: serde_json::json!({
-            "ts_ms": 1_700_000_000_000_i64,
+            "ts_ms": now_ms,
             "sweep_ms": 14.5,
             "sweep_budget_ms": 50.0,
             "sweep_history_ms": [12.0, 13.5, 14.5],
@@ -641,4 +645,359 @@ async fn test_hud_xss_payload_is_safe_in_api_and_html() {
     let sp = parsed.boxes.iter().find(|b| b.id == "spatial").unwrap();
     assert_eq!(sp.status, HudStatus::Red);
     assert!(sp.findings[0].summary.contains(xss));
+}
+
+#[test]
+fn test_hud_consumer_map_rosetta_and_signals_shapes() {
+    let now_ms = 1_700_000_010_000_i64;
+
+    // 1. Consumer's idle map shape (non-empty symbols map, 0 snapshots, latest_snapshot=null)
+    //    must classify Box 3 as Slate/IDLE (NOT Green!).
+    let idle_map_state = ReportState {
+        health: vec![
+            EvaluatorHealth {
+                name: "EVAL.ROSETTA".to_owned(),
+                status: EvaluatorStatus::Healthy,
+                last_sweep_ms: now_ms,
+                sweep_latency_ms: 1.5,
+                active_findings: 0,
+                last_error: None,
+            },
+            EvaluatorHealth {
+                name: "EVAL.SIGNALS".to_owned(),
+                status: EvaluatorStatus::Healthy,
+                last_sweep_ms: now_ms,
+                sweep_latency_ms: 1.2,
+                active_findings: 0,
+                last_error: None,
+            },
+        ],
+        rosetta_summary: serde_json::json!({
+            "ts_ms": now_ms,
+            "buffered_transitions": 0,
+            "zones": 0,
+            "symbols": {
+                "NQ": {
+                    "zone_polarity_lags": {},
+                    "journey_brier": null,
+                    "role_accuracy": { "right": 0, "resolved": 0 },
+                    "buffered_snapshots": 0,
+                    "latest_snapshot": null
+                },
+                "DAX": {
+                    "zone_polarity_lags": {},
+                    "journey_brier": null,
+                    "role_accuracy": { "right": 0, "resolved": 0 },
+                    "buffered_snapshots": 0,
+                    "latest_snapshot": null
+                }
+            }
+        }),
+        signals_summary: serde_json::json!({
+            "ts_ms": now_ms,
+            "pending_count": 0,
+            "recent_signals": [],
+            "recent_outcomes": [
+                { "mfe_15m_pts": 8.0, "mae_15m_pts": -3.0, "mfe_60m_pts": 18.0, "mae_60m_pts": -6.0, "mfe_90m_pts": 24.0, "mae_90m_pts": -8.0 },
+                { "mfe_15m_pts": 12.0, "mae_15m_pts": -5.0, "mfe_60m_pts": 22.0, "mae_60m_pts": -9.0, "mfe_90m_pts": 30.0, "mae_90m_pts": -10.0 }
+            ]
+        }),
+        runtime_summary: serde_json::json!({ "ts_ms": now_ms, "sweep_ms": 5.0, "rss_mb": 40.0 }),
+        ..ReportState::default()
+    };
+    let snap_idle = build_hud_snapshot(&idle_map_state, now_ms + 2_000);
+    let ros_idle = snap_idle.boxes.iter().find(|b| b.id == "rosetta").unwrap();
+    assert_eq!(ros_idle.status, HudStatus::Slate);
+    assert_eq!(ros_idle.badge, "IDLE");
+    // Signals has 2 recent_outcomes -> MUST be Green/PASS, not Slate!
+    let sig_outcomes = snap_idle.boxes.iter().find(|b| b.id == "signals").unwrap();
+    assert_eq!(sig_outcomes.status, HudStatus::Green);
+    assert_eq!(sig_outcomes.badge, "PASS");
+
+    // 2. Populated consumer map shape (buffered_snapshots=30, latest_snapshot, journey_brier, role_accuracy)
+    //    plus recent_signals_count & recent_signals -> both Box 3 and Box 4 Green/PASS.
+    let active_map_state = ReportState {
+        health: idle_map_state.health.clone(),
+        rosetta_summary: serde_json::json!({
+            "ts_ms": now_ms,
+            "buffered_transitions": 3,
+            "symbols": {
+                "NQ": {
+                    "zone_polarity_lags": { "Z1": 2, "Z2": 0 },
+                    "journey_brier": { "brier": 0.21, "n": 10 },
+                    "role_accuracy": { "right": 8, "resolved": 10 },
+                    "buffered_snapshots": 30,
+                    "latest_snapshot": {
+                        "delta_dir": "UP",
+                        "ladder_state": "Climbing",
+                        "zone_count": 6
+                    }
+                }
+            }
+        }),
+        signals_summary: serde_json::json!({
+            "ts_ms": now_ms,
+            "pending_count": 1,
+            "recent_signals_count": 3,
+            "recent_signals": [
+                { "family": "MOM", "symbol": "NQ", "tf": "15m", "side": "LONG" },
+                { "family": "BRK", "symbol": "DAX", "tf": "5m", "side": "SHORT" }
+            ],
+            "recent_outcomes": [
+                { "mfe_15m_pts": 10.0, "mae_15m_pts": -4.0, "mfe_60m_pts": 20.0, "mae_60m_pts": -7.0, "mfe_90m_pts": 28.0, "mae_90m_pts": -9.0 }
+            ]
+        }),
+        runtime_summary: serde_json::json!({ "ts_ms": now_ms, "sweep_ms": 5.0, "rss_mb": 40.0 }),
+        ..ReportState::default()
+    };
+    let snap_active = build_hud_snapshot(&active_map_state, now_ms + 2_000);
+    let ros_active = snap_active
+        .boxes
+        .iter()
+        .find(|b| b.id == "rosetta")
+        .unwrap();
+    assert_eq!(ros_active.status, HudStatus::Green);
+    assert_eq!(ros_active.badge, "PASS");
+    let sig_active = snap_active
+        .boxes
+        .iter()
+        .find(|b| b.id == "signals")
+        .unwrap();
+    assert_eq!(sig_active.status, HudStatus::Green);
+    assert_eq!(sig_active.badge, "PASS");
+}
+
+#[test]
+fn test_hud_staleness_budgets_default_reason_dedup_and_card_elements() {
+    let base_ms = 1_700_000_000_000_i64;
+
+    // 1. I2: Sweep stopped 3600s ago -> runtime RED/STALE, overall RED 'STALE — SWEEP STOPPED',
+    //    no box remains Green (all stale healthy boxes downgraded to SLATE/STALE).
+    let stale_state = ReportState {
+        health: vec![
+            EvaluatorHealth {
+                name: "EVAL.SPATIAL".to_owned(),
+                status: EvaluatorStatus::Healthy,
+                last_sweep_ms: base_ms,
+                sweep_latency_ms: 2.0,
+                active_findings: 0,
+                last_error: None,
+            },
+            EvaluatorHealth {
+                name: "EVAL.ROSETTA".to_owned(),
+                status: EvaluatorStatus::Healthy,
+                last_sweep_ms: base_ms,
+                sweep_latency_ms: 2.0,
+                active_findings: 0,
+                last_error: None,
+            },
+        ],
+        spatial_summary: serde_json::json!({ "symbols": [{"symbol": "NQ", "spot": 20000.0}] }),
+        rosetta_summary: serde_json::json!({ "zones": 4 }),
+        signals_summary: serde_json::json!({ "signals_24h": 5 }),
+        tool_accuracy: vec![ToolAccuracyRow {
+            actor: "agent-a".to_owned(),
+            tool_name: "read_state".to_owned(),
+            calls_24h: 10,
+            accuracy_pct: Some(95.0),
+            p95_latency_ms: 10.0,
+            error_rate_pct: 0.0,
+        }],
+        scorecard: Some(compute_scorecard(&load_sample_trades(), 1, 42)),
+        alert_routing_summary: serde_json::json!({
+            "sinks": [{"name": "webhook", "status": "GREEN"}],
+            "almanac_halted": false
+        }),
+        runtime_summary: serde_json::json!({
+            "ts_ms": base_ms,
+            "sweep_ms": 8.0,
+            "rss_mb": 40.0
+        }),
+        ..ReportState::default()
+    };
+    let stale_snap = build_hud_snapshot(&stale_state, base_ms + 3_600_000);
+    assert_eq!(stale_snap.overall_status, HudStatus::Red);
+    assert_eq!(stale_snap.verdict_label, "STALE — SWEEP STOPPED");
+    assert_eq!(stale_snap.healthy_count, 0);
+    assert_eq!(stale_snap.broken_count, 1);
+    let rt_box = stale_snap.boxes.iter().find(|b| b.id == "runtime").unwrap();
+    assert_eq!(rt_box.status, HudStatus::Red);
+    assert_eq!(rt_box.badge, "STALE");
+    assert!(rt_box.reasons[0].contains("No sweep for 3600s > 30s"));
+    for id in [
+        "overview",
+        "spatial",
+        "rosetta",
+        "signals",
+        "llm_tools",
+        "exec",
+        "routing",
+    ] {
+        let b = stale_snap.boxes.iter().find(|x| x.id == id).unwrap();
+        assert_eq!(
+            b.status,
+            HudStatus::Slate,
+            "box {id} must not stay Green when stale"
+        );
+        assert_eq!(b.badge, "STALE", "box {id} badge must be STALE");
+    }
+
+    // 2. M3 (custom budgets) + M5 (Unhealthy with last_error=None) + M6 (fingerprint dedup) + I3 (blind_actions_count).
+    let active_f = Finding::new(
+        "EVAL.LLM_TOOLS",
+        "LLM_BLIND_ACTION",
+        Severity::Critical,
+        "NQ",
+        "actor-1",
+        "Action taken without reading state",
+        1.0,
+        0.0,
+        "LLM-003",
+        serde_json::json!({}),
+        base_ms + 9_000,
+    );
+    let older_same_fp = Finding::new(
+        "EVAL.LLM_TOOLS",
+        "LLM_BLIND_ACTION",
+        Severity::Critical,
+        "NQ",
+        "actor-1",
+        "Action taken without reading state",
+        1.0,
+        0.0,
+        "LLM-003",
+        serde_json::json!({}),
+        base_ms + 1_000,
+    );
+    let hist_dup_a = Finding::new(
+        "EVAL.LLM_TOOLS",
+        "LLM_TOOL_STALE_DATA",
+        Severity::Warn,
+        "NQ",
+        "tool-x",
+        "Stale output",
+        30.0,
+        65.0,
+        "LLM-002",
+        serde_json::json!({}),
+        base_ms + 2_000,
+    );
+    let hist_dup_b = Finding::new(
+        "EVAL.LLM_TOOLS",
+        "LLM_TOOL_STALE_DATA",
+        Severity::Warn,
+        "NQ",
+        "tool-x",
+        "Stale output",
+        30.0,
+        75.0,
+        "LLM-002",
+        serde_json::json!({}),
+        base_ms + 5_000,
+    );
+
+    let custom_state = ReportState {
+        health: vec![EvaluatorHealth {
+            name: "EVAL.SPATIAL".to_owned(),
+            status: EvaluatorStatus::Unhealthy,
+            last_sweep_ms: base_ms + 10_000,
+            sweep_latency_ms: 2.0,
+            active_findings: 0,
+            last_error: None,
+        }],
+        active_findings: vec![active_f.clone()],
+        findings: vec![active_f, older_same_fp, hist_dup_a, hist_dup_b],
+        runtime_summary: serde_json::json!({
+            "ts_ms": base_ms + 10_000,
+            "sweep_ms": 60.0,
+            "sweep_budget_ms": 100.0,
+            "rss_mb": 200.0,
+            "rss_budget_mb": 400.0
+        }),
+        ..ReportState::default()
+    };
+    let custom_snap = build_hud_snapshot(&custom_state, base_ms + 15_000);
+    // M3: 60/100ms & 200/400MB are well within configured budgets -> runtime Green!
+    let rt_ok = custom_snap
+        .boxes
+        .iter()
+        .find(|b| b.id == "runtime")
+        .unwrap();
+    assert_eq!(rt_ok.status, HudStatus::Green);
+    assert_eq!(rt_ok.badge, "HEALTHY");
+
+    // M3 breach uses configured budget in reason string.
+    let mut breach_state = custom_state.clone();
+    breach_state.runtime_summary = serde_json::json!({
+        "ts_ms": base_ms + 10_000,
+        "sweep_ms": 112.5,
+        "sweep_budget_ms": 100.0,
+        "rss_mb": 420.0,
+        "rss_budget_mb": 400.0
+    });
+    let breach_snap = build_hud_snapshot(&breach_state, base_ms + 15_000);
+    let rt_bad = breach_snap
+        .boxes
+        .iter()
+        .find(|b| b.id == "runtime")
+        .unwrap();
+    assert_eq!(rt_bad.status, HudStatus::Red);
+    assert!(rt_bad.reasons[0].contains("exceeds 100 ms budget"));
+    assert!(rt_bad.reasons[1].contains("exceeds 400 MB budget"));
+
+    // M5: Unhealthy with last_error=None gets default reason.
+    let sp_box = custom_snap
+        .boxes
+        .iter()
+        .find(|b| b.id == "spatial")
+        .unwrap();
+    assert_eq!(sp_box.status, HudStatus::Red);
+    assert_eq!(sp_box.reasons, vec!["EVAL.SPATIAL: evaluator unhealthy"]);
+
+    // M6 + I3: Deduplicated by fingerprint (1 active + 1 newest history = 2 total, no older duplicate of active!).
+    let llm_box = custom_snap
+        .boxes
+        .iter()
+        .find(|b| b.id == "llm_tools")
+        .unwrap();
+    assert_eq!(llm_box.metrics["blind_actions_count"], 1);
+    assert_eq!(llm_box.findings.len(), 2);
+    assert!(llm_box.findings[0].active);
+    assert_eq!(llm_box.findings[0].code, "LLM_BLIND_ACTION");
+    assert!(!llm_box.findings[1].active);
+    assert_eq!(llm_box.findings[1].code, "LLM_TOOL_STALE_DATA");
+    assert_eq!(llm_box.findings[1].ts_ms, base_ms + 5_000);
+
+    // 3. Static HTML/JS contains required I2/I3/M6/M9/M12 elements and omits RESOLVED/24H.
+    let html = render_hud_html();
+    for needle in [
+        "isDisconnected",
+        "snapServerAgeMs",
+        "Px Off-Mkt",
+        "Indicator",
+        "Wall Clear",
+        "+15m MFE/MAE",
+        "+60m MFE/MAE",
+        "+90m MFE/MAE",
+        "Blind Actions: ",
+        "Self-Hedge:",
+        "Zone Stack:",
+        "Slippage:",
+        "Family Bleed:",
+        "Max DD",
+        "Bootstrap 95% CI",
+        "Almanac: HALTED",
+        "Almanac: CLEAR",
+        "24H HISTORY",
+        "EXEC ENABLED",
+    ] {
+        assert!(
+            html.contains(needle),
+            "HUD HTML missing expected token `{needle}`"
+        );
+    }
+    assert!(
+        !html.contains("RESOLVED/24H"),
+        "non-active drawer label must be 24H HISTORY, not RESOLVED/24H"
+    );
 }
