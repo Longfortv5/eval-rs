@@ -1,0 +1,357 @@
+use eval_core::{CandleBar, SignalEvent};
+use eval_sim::{simulate_signals, SimConfig, SimExitReason};
+use serde_json::json;
+
+fn make_signal(
+    signal_id: &str,
+    symbol: &str,
+    side: &str,
+    price: f64,
+    stop_pts: Option<f64>,
+    target_pts: Option<f64>,
+    ts_ms: i64,
+) -> SignalEvent {
+    SignalEvent {
+        signal_id: signal_id.to_string(),
+        family: "WPRDIV".to_string(),
+        tf: "5m".to_string(),
+        symbol: symbol.to_string(),
+        side: side.to_string(),
+        price,
+        stop_pts,
+        target_pts,
+        ts_ms,
+        counterfactual: false,
+        gate_reason: None,
+        meta: json!({}),
+    }
+}
+
+fn make_counterfactual(mut sig: SignalEvent) -> SignalEvent {
+    sig.counterfactual = true;
+    sig.gate_reason = Some("regime_compressed".to_string());
+    sig
+}
+
+fn make_bar(ts_ms: i64, open: f64, high: f64, low: f64, close: f64) -> CandleBar {
+    CandleBar {
+        ts_ms,
+        open,
+        high,
+        low,
+        close,
+        volume: 100.0,
+    }
+}
+
+#[test]
+fn test_sim_stop_before_target_tie_and_non_overlapping_lock() {
+    let cfg = SimConfig {
+        spread_pts: 0.25,
+        slippage_pts: 0.50,
+        max_hold_bars: 10,
+        non_overlapping: true,
+        mfe_trail_activate_pts: None,
+        mfe_trail_dist_pts: None,
+    };
+    let cost = cfg.spread_pts + cfg.slippage_pts;
+
+    let signals = vec![
+        // Signal 1: LONG entry 100.0, SL 90.0 (-10), TP 110.0 (+10) at ts=1000.
+        make_signal("sig-1", "NQ", "LONG", 100.0, Some(10.0), Some(10.0), 1000),
+        // Signal 2: Same symbol NQ arriving while Signal 1 is open (1500 < 2000) -> skipped.
+        make_signal("sig-2", "NQ", "LONG", 102.0, Some(5.0), Some(10.0), 1500),
+        // Signal 3: Different symbol DAX arriving concurrently at 1500 -> MUST be simulated.
+        make_signal("sig-3", "DAX", "LONG", 100.0, Some(10.0), Some(10.0), 1500),
+        // Signal 4: Same symbol NQ arriving at exit timestamp (2000 == 2000) -> allowed.
+        make_signal("sig-4", "NQ", "LONG", 105.0, Some(10.0), Some(5.0), 2000),
+    ];
+
+    let bars = vec![
+        // Signal bar itself (ts=1000) must be ignored for Signal 1.
+        make_bar(1000, 100.0, 120.0, 80.0, 100.0),
+        // Bar 1 after sig-1 & sig-3 (ts=2000): hits BOTH SL 90.0 and TP 110.0!
+        make_bar(2000, 100.0, 112.0, 89.0, 105.0),
+        // Bar 2 (ts=3000): hits sig-4 TP at 110.0 (+5.0) without hitting SL 95.0.
+        make_bar(3000, 105.0, 111.0, 99.0, 110.0),
+    ];
+
+    let trades = simulate_signals(&signals, &bars, &cfg);
+    assert_eq!(trades.len(), 3);
+
+    // sig-1: StopLoss wins tie over TakeProfit.
+    assert_eq!(trades[0].signal_id, "sig-1");
+    assert_eq!(trades[0].symbol, "NQ");
+    assert_eq!(trades[0].exit_reason, SimExitReason::StopLoss);
+    assert_eq!(trades[0].exit_px, 90.0);
+    assert_eq!(trades[0].exit_ts_ms, 2000);
+    assert!((trades[0].gross_pts - (-10.0)).abs() < 1e-9);
+    assert!((trades[0].net_pts - (-10.0 - cost)).abs() < 1e-9);
+
+    // sig-2 was skipped; sig-3 (DAX) ran concurrently and also stopped out on bar ts=2000.
+    assert_eq!(trades[1].signal_id, "sig-3");
+    assert_eq!(trades[1].symbol, "DAX");
+    assert_eq!(trades[1].exit_reason, SimExitReason::StopLoss);
+    assert!((trades[1].gross_pts - (-10.0)).abs() < 1e-9);
+
+    // sig-4 entered after sig-1 exited and took profit on bar ts=3000.
+    assert_eq!(trades[2].signal_id, "sig-4");
+    assert_eq!(trades[2].symbol, "NQ");
+    assert_eq!(trades[2].exit_reason, SimExitReason::TakeProfit);
+    assert!((trades[2].gross_pts - 5.0).abs() < 1e-9);
+    assert!((trades[2].net_pts - (5.0 - cost)).abs() < 1e-9);
+}
+
+#[test]
+fn test_sim_mfe_trail_and_horizon_excursions() {
+    let cfg = SimConfig {
+        spread_pts: 0.5,
+        slippage_pts: 0.5,
+        max_hold_bars: 3,
+        non_overlapping: true,
+        mfe_trail_activate_pts: Some(32.0),
+        mfe_trail_dist_pts: Some(34.0),
+    };
+    let cost = cfg.spread_pts + cfg.slippage_pts;
+
+    // Part A: LONG rallies +40pts activating 32/34 MFE trail (-> stop at entry+6 = 106.0),
+    // then pulls back 34pts to 106.0 -> closes MfeTrail with gross_pts = 6.0, mfe_pts = 40.0.
+    let trail_signal = vec![make_signal(
+        "trail-long",
+        "NQ",
+        "LONG",
+        100.0,
+        Some(50.0),
+        Some(80.0),
+        1000,
+    )];
+    let trail_bars = vec![
+        make_bar(1000, 99.0, 100.5, 98.5, 100.0),
+        // Bar 1: rallies +40pts (high=140.0). Low=100.0 must NOT false-trigger trail on same bar.
+        make_bar(2000, 100.0, 140.0, 100.0, 138.0),
+        // Bar 2: pulls back 34pts from 140.0 peak to 106.0 (entry + 6).
+        make_bar(3000, 138.0, 139.0, 106.0, 108.0),
+    ];
+
+    let trail_trades = simulate_signals(&trail_signal, &trail_bars, &cfg);
+    assert_eq!(trail_trades.len(), 1);
+    let t = &trail_trades[0];
+    assert_eq!(t.exit_reason, SimExitReason::MfeTrail);
+    assert_eq!(t.exit_px, 106.0);
+    assert_eq!(t.exit_ts_ms, 3000);
+    assert!((t.gross_pts - 6.0).abs() < 1e-9);
+    assert!((t.net_pts - (6.0 - cost)).abs() < 1e-9);
+    assert!((t.mfe_pts - 40.0).abs() < 1e-9);
+    assert!((t.mae_pts - 0.0).abs() < 1e-9);
+
+    // Part B: StopLoss still wins tie against an armed MfeTrail on the same bar.
+    let tie_signal = vec![make_signal(
+        "sl-beats-trail",
+        "NQ",
+        "LONG",
+        100.0,
+        Some(10.0),
+        Some(80.0),
+        1000,
+    )];
+    let tie_bars = vec![
+        make_bar(2000, 100.0, 135.0, 95.0, 130.0), // arms trail: 100 + (35-34) = 101.0
+        make_bar(3000, 130.0, 130.0, 88.0, 89.0),  // hits both MfeTrail (101) and SL (90)
+    ];
+    let tie_trades = simulate_signals(&tie_signal, &tie_bars, &cfg);
+    assert_eq!(tie_trades.len(), 1);
+    assert_eq!(tie_trades[0].exit_reason, SimExitReason::StopLoss);
+    assert_eq!(tie_trades[0].exit_px, 90.0);
+
+    // Part C: HorizonTimeout across max_hold_bars=3 records full MFE and MAE excursions.
+    let horizon_signal = vec![make_signal(
+        "horizon-long",
+        "NQ",
+        "LONG",
+        100.0,
+        Some(20.0),
+        Some(50.0),
+        1000,
+    )];
+    let horizon_bars = vec![
+        make_bar(2000, 100.0, 118.0, 98.0, 112.0), // mfe=18, mae=2
+        make_bar(3000, 112.0, 114.0, 91.0, 95.0),  // mfe=18, mae=9
+        make_bar(4000, 95.0, 105.0, 94.0, 103.0),  // 3rd bar close = 103.0 -> HorizonTimeout
+        make_bar(5000, 103.0, 160.0, 70.0, 150.0), // beyond max_hold_bars, ignored
+    ];
+
+    let horizon_trades = simulate_signals(&horizon_signal, &horizon_bars, &cfg);
+    assert_eq!(horizon_trades.len(), 1);
+    let h = &horizon_trades[0];
+    assert_eq!(h.exit_reason, SimExitReason::HorizonTimeout);
+    assert_eq!(h.exit_px, 103.0);
+    assert_eq!(h.exit_ts_ms, 4000);
+    assert!((h.gross_pts - 3.0).abs() < 1e-9);
+    assert!((h.net_pts - (3.0 - cost)).abs() < 1e-9);
+    assert!((h.mfe_pts - 18.0).abs() < 1e-9);
+    assert!((h.mae_pts - 9.0).abs() < 1e-9);
+}
+
+#[test]
+fn test_sim_short_side_stop_target_and_mfe_trail() {
+    let cfg = SimConfig {
+        spread_pts: 0.2,
+        slippage_pts: 0.3,
+        max_hold_bars: 5,
+        non_overlapping: false,
+        mfe_trail_activate_pts: Some(20.0),
+        mfe_trail_dist_pts: Some(10.0),
+    };
+
+    // 1. SHORT SL before TP tie (entry 200, SL=210, TP=190).
+    let sig_sl = make_signal(
+        "short-sl",
+        "NQ",
+        "SHORT",
+        200.0,
+        Some(10.0),
+        Some(10.0),
+        1000,
+    );
+    // 2. Case-insensitive "sell" TakeProfit (entry 200, SL=215, TP=185).
+    let sig_tp = make_signal(
+        "short-tp",
+        "NQ",
+        "sell",
+        200.0,
+        Some(15.0),
+        Some(15.0),
+        3000,
+    );
+    // 3. SHORT MFE trail: drops -25pts (to 175, mfe=25 >= 20 -> trail stop = 200 - (25-10) = 185),
+    //    then bounces to 185 -> MfeTrail with gross_pts = +15.0.
+    let sig_trail = make_signal(
+        "short-trail",
+        "NQ",
+        "short",
+        200.0,
+        Some(30.0),
+        Some(40.0),
+        5000,
+    );
+
+    let bars = vec![
+        make_bar(2000, 200.0, 212.0, 188.0, 195.0), // hits both SL 210 and TP 190 -> StopLoss
+        make_bar(4000, 200.0, 204.0, 184.0, 186.0), // hits TP 185 without SL 215 -> TakeProfit
+        make_bar(6000, 200.0, 202.0, 175.0, 178.0), // mfe=25, trail_px=185
+        make_bar(7000, 178.0, 186.0, 177.0, 184.0), // bounces to 185 -> MfeTrail
+    ];
+
+    let trades = simulate_signals(&[sig_sl, sig_tp, sig_trail], &bars, &cfg);
+    assert_eq!(trades.len(), 3);
+
+    assert_eq!(trades[0].signal_id, "short-sl");
+    assert_eq!(trades[0].exit_reason, SimExitReason::StopLoss);
+    assert_eq!(trades[0].exit_px, 210.0);
+    assert!((trades[0].gross_pts - (-10.0)).abs() < 1e-9);
+    assert!((trades[0].net_pts - (-10.5)).abs() < 1e-9);
+
+    assert_eq!(trades[1].signal_id, "short-tp");
+    assert_eq!(trades[1].side, "SHORT");
+    assert_eq!(trades[1].exit_reason, SimExitReason::TakeProfit);
+    assert_eq!(trades[1].exit_px, 185.0);
+    assert!((trades[1].gross_pts - 15.0).abs() < 1e-9);
+
+    assert_eq!(trades[2].signal_id, "short-trail");
+    assert_eq!(trades[2].exit_reason, SimExitReason::MfeTrail);
+    assert_eq!(trades[2].exit_px, 185.0);
+    assert!((trades[2].gross_pts - 15.0).abs() < 1e-9);
+    assert!((trades[2].mfe_pts - 25.0).abs() < 1e-9);
+}
+
+#[test]
+fn test_sim_non_overlapping_false_allows_concurrent_same_symbol() {
+    let cfg = SimConfig {
+        spread_pts: 0.0,
+        slippage_pts: 0.0,
+        max_hold_bars: 2,
+        non_overlapping: false,
+        mfe_trail_activate_pts: None,
+        mfe_trail_dist_pts: None,
+    };
+
+    let signals = vec![
+        make_signal("s1", "NQ", "buy", 100.0, Some(20.0), Some(20.0), 1000),
+        make_counterfactual(make_signal(
+            "s2",
+            "NQ",
+            "LONG",
+            101.0,
+            Some(20.0),
+            Some(20.0),
+            2000,
+        )),
+    ];
+    let bars = vec![
+        make_bar(2000, 100.0, 103.0, 99.0, 101.0),
+        make_bar(3000, 101.0, 104.0, 98.0, 102.0),
+        make_bar(4000, 102.0, 105.0, 100.0, 104.0),
+    ];
+
+    let trades = simulate_signals(&signals, &bars, &cfg);
+    assert_eq!(trades.len(), 2);
+    assert_eq!(trades[0].signal_id, "s1");
+    assert_eq!(trades[0].exit_reason, SimExitReason::HorizonTimeout);
+    assert_eq!(trades[0].exit_ts_ms, 3000);
+    assert!(!trades[0].counterfactual);
+
+    assert_eq!(trades[1].signal_id, "s2");
+    assert_eq!(trades[1].side, "LONG");
+    assert_eq!(trades[1].exit_reason, SimExitReason::HorizonTimeout);
+    assert_eq!(trades[1].exit_ts_ms, 4000);
+    assert!(trades[1].counterfactual);
+}
+
+#[test]
+fn test_sim_end_of_data_counterfactual_sorting_and_invalid_filtering() {
+    let cfg = SimConfig {
+        spread_pts: 0.0,
+        slippage_pts: 0.0,
+        max_hold_bars: 5,
+        non_overlapping: true,
+        mfe_trail_activate_pts: None,
+        mfe_trail_dist_pts: None,
+    };
+
+    // Intentionally unsorted signals + invalid sides/prices + signal after last bar.
+    let signals = vec![
+        make_signal("after-bars", "NQ", "LONG", 100.0, None, None, 5000),
+        make_signal("bad-side", "NQ", "HOLD", 100.0, None, None, 1000),
+        make_signal("bad-nan", "NQ", "LONG", f64::NAN, None, None, 1000),
+        make_signal("bad-zero", "NQ", "LONG", 0.0, None, None, 1000),
+        make_signal("bad-neg", "NQ", "SHORT", -10.0, None, None, 1000),
+        make_counterfactual(make_signal(
+            "valid-eod",
+            "NQ",
+            "Buy",
+            100.0,
+            Some(50.0),
+            Some(50.0),
+            1000,
+        )),
+    ];
+
+    // Intentionally unsorted bars; fewer than max_hold_bars=5 bars follow ts=1000.
+    let bars = vec![
+        make_bar(3000, 102.0, 108.0, 99.0, 106.0),
+        make_bar(2000, 100.0, 104.0, 97.0, 102.0),
+    ];
+
+    let trades = simulate_signals(&signals, &bars, &cfg);
+    assert_eq!(trades.len(), 1);
+    let t = &trades[0];
+    assert_eq!(t.signal_id, "valid-eod");
+    assert_eq!(t.side, "LONG");
+    assert!(t.counterfactual);
+    assert_eq!(t.exit_reason, SimExitReason::EndOfData);
+    assert_eq!(t.exit_ts_ms, 3000);
+    assert_eq!(t.exit_px, 106.0);
+    assert!((t.gross_pts - 6.0).abs() < 1e-9);
+    assert!((t.mfe_pts - 8.0).abs() < 1e-9);
+    assert!((t.mae_pts - 3.0).abs() < 1e-9);
+}

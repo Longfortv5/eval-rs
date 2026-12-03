@@ -1,0 +1,13 @@
+[package]
+name = "eval-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic non-overlapping 1-trade and MFE trail simulator for eval-rs"
+
+[dependencies]
+eval-core = { path = "../eval-core" }
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
