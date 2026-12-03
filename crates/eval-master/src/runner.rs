@@ -1,6 +1,7 @@
 //! Panic-isolated and timeout-guarded sub-evaluator orchestrator.
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8,7 +9,7 @@ use eval_core::{
     AlertSink, EvalError, EvaluatorHealth, EvaluatorStatus, Finding, SubEvaluator, TelemetryStore,
 };
 use tokio::sync::Mutex;
-use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
 
 use crate::router::AlertRouter;
 
@@ -26,7 +27,9 @@ enum SweepOutcome {
     Panicked(String),
 }
 
-type SweepTaskResult = (
+type SweepTaskOutput = (
+    usize,
+    String,
     Result<Result<Vec<Finding>, EvalError>, tokio::time::error::Elapsed>,
     f64,
 );
@@ -70,57 +73,65 @@ impl MasterRunner {
 
     /// Executes one concurrent evaluation pass across all registered evaluators at `now_ms`.
     ///
-    /// Panics, timeouts, and evaluator errors are isolated per evaluator so healthy evaluators
-    /// continue persisting findings and emitting alerts.
+    /// Tasks are drained as they complete via [`JoinSet`] so slow or timed-out evaluators do not
+    /// delay telemetry persistence or alert delivery for faster healthy siblings, while preserving
+    /// registration order in the returned [`EvaluatorHealth`] vector.
     pub async fn run_once(&mut self, now_ms: i64) -> Vec<EvaluatorHealth> {
         let timeout_dur = Duration::from_millis(self.sweep_timeout_ms);
         let sweep_start = Instant::now();
+        let mut join_set: JoinSet<SweepTaskOutput> = JoinSet::new();
+        let mut task_meta = HashMap::with_capacity(self.evaluators.len());
 
-        let tasks: Vec<(String, JoinHandle<SweepTaskResult>)> = self
-            .evaluators
-            .iter()
-            .map(|entry| {
-                let eval_arc = Arc::clone(&entry.evaluator);
-                let handle = tokio::spawn(async move {
-                    let start = Instant::now();
-                    let mut guard = eval_arc.lock().await;
-                    let res = tokio::time::timeout(timeout_dur, guard.evaluate()).await;
-                    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-                    (res, elapsed_ms)
-                });
-                (entry.name.clone(), handle)
-            })
-            .collect();
+        for (idx, entry) in self.evaluators.iter().enumerate() {
+            let eval_arc = Arc::clone(&entry.evaluator);
+            let name = entry.name.clone();
+            let abort_handle = join_set.spawn(async move {
+                let start = Instant::now();
+                let mut guard = eval_arc.lock().await;
+                let res = tokio::time::timeout(timeout_dur, guard.evaluate()).await;
+                let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                (idx, name, res, elapsed_ms)
+            });
+            task_meta.insert(abort_handle.id(), (idx, entry.name.clone()));
+        }
 
-        let mut health_reports = Vec::with_capacity(tasks.len());
+        let mut health_slots: Vec<Option<EvaluatorHealth>> = vec![None; self.evaluators.len()];
 
-        for (name, handle) in tasks {
-            let (outcome, latency_ms) = match handle.await {
-                Ok((Ok(Ok(findings)), elapsed_ms)) => {
-                    (SweepOutcome::Findings(findings), elapsed_ms)
+        while let Some(joined) = join_set.join_next().await {
+            let (idx, name, outcome, latency_ms) = match joined {
+                Ok((idx, name, Ok(Ok(findings)), elapsed_ms)) => {
+                    (idx, name, SweepOutcome::Findings(findings), elapsed_ms)
                 }
-                Ok((Ok(Err(err)), elapsed_ms)) => {
-                    (SweepOutcome::EvalErr(err.to_string()), elapsed_ms)
+                Ok((idx, name, Ok(Err(err)), elapsed_ms)) => (
+                    idx,
+                    name,
+                    SweepOutcome::EvalErr(err.to_string()),
+                    elapsed_ms,
+                ),
+                Ok((idx, name, Err(_elapsed), elapsed_ms)) => {
+                    (idx, name, SweepOutcome::TimedOut, elapsed_ms)
                 }
-                Ok((Err(_elapsed), elapsed_ms)) => (SweepOutcome::TimedOut, elapsed_ms),
                 Err(join_err) => {
                     let elapsed_ms = sweep_start.elapsed().as_secs_f64() * 1000.0;
+                    let (idx, name) = task_meta
+                        .remove(&join_err.id())
+                        .expect("task id registered on spawn");
                     let outcome = if join_err.is_panic() {
                         SweepOutcome::Panicked(extract_panic_message(join_err.into_panic()))
                     } else {
                         SweepOutcome::EvalErr(format!("evaluator task join failure: {join_err}"))
                     };
-                    (outcome, elapsed_ms)
+                    (idx, name, outcome, elapsed_ms)
                 }
             };
 
             let health = self
                 .finalize_sweep(&name, outcome, now_ms, latency_ms)
                 .await;
-            health_reports.push(health);
+            health_slots[idx] = Some(health);
         }
 
-        health_reports
+        health_slots.into_iter().flatten().collect()
     }
 
     async fn finalize_sweep(
@@ -130,9 +141,8 @@ impl MasterRunner {
         now_ms: i64,
         sweep_latency_ms: f64,
     ) -> EvaluatorHealth {
-        match outcome {
+        let (status, last_error) = match outcome {
             SweepOutcome::Findings(findings) => {
-                let active_findings = findings.len();
                 let mut downstream_errors = Vec::new();
 
                 if !findings.is_empty() {
@@ -151,51 +161,36 @@ impl MasterRunner {
                     }
                 }
 
-                let (status, last_error) = if downstream_errors.is_empty() {
+                if downstream_errors.is_empty() {
                     (EvaluatorStatus::Healthy, None)
                 } else {
                     (
                         EvaluatorStatus::Degraded,
                         Some(downstream_errors.join("; ")),
                     )
-                };
-
-                EvaluatorHealth {
-                    name: name.to_string(),
-                    status,
-                    last_sweep_ms: now_ms,
-                    sweep_latency_ms,
-                    active_findings,
-                    last_error,
                 }
             }
-            SweepOutcome::TimedOut => EvaluatorHealth {
-                name: name.to_string(),
-                status: EvaluatorStatus::Degraded,
-                last_sweep_ms: now_ms,
-                sweep_latency_ms,
-                active_findings: 0,
-                last_error: Some(format!(
+            SweepOutcome::TimedOut => (
+                EvaluatorStatus::Degraded,
+                Some(format!(
                     "evaluator sweep timed out after {}ms",
                     self.sweep_timeout_ms
                 )),
-            },
-            SweepOutcome::EvalErr(msg) => EvaluatorHealth {
-                name: name.to_string(),
-                status: EvaluatorStatus::Unhealthy,
-                last_sweep_ms: now_ms,
-                sweep_latency_ms,
-                active_findings: 0,
-                last_error: Some(msg),
-            },
-            SweepOutcome::Panicked(msg) => EvaluatorHealth {
-                name: name.to_string(),
-                status: EvaluatorStatus::Unhealthy,
-                last_sweep_ms: now_ms,
-                sweep_latency_ms,
-                active_findings: 0,
-                last_error: Some(format!("evaluator panicked: {msg}")),
-            },
+            ),
+            SweepOutcome::EvalErr(msg) => (EvaluatorStatus::Unhealthy, Some(msg)),
+            SweepOutcome::Panicked(msg) => (
+                EvaluatorStatus::Unhealthy,
+                Some(format!("evaluator panicked: {msg}")),
+            ),
+        };
+
+        EvaluatorHealth {
+            name: name.to_string(),
+            status,
+            last_sweep_ms: now_ms,
+            sweep_latency_ms,
+            active_findings: self.router.active_count(name),
+            last_error,
         }
     }
 }

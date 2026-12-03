@@ -554,3 +554,273 @@ async fn test_runner_degrades_on_sink_failure_without_dropping_other_sinks() {
     assert_eq!(alerts.len(), 1);
     assert_eq!(alerts[0].finding, finding);
 }
+
+#[test]
+fn test_alert_router_multi_evaluator_flood_isolation() {
+    let mut router = AlertRouter::new(AlertRouterConfig::default());
+
+    let jack_flood: Vec<Finding> = (0..25)
+        .map(|i| {
+            make_finding(
+                "jack",
+                "SIGNAL_DROP",
+                Severity::Critical,
+                &format!("SIG-{i}"),
+                10_000,
+            )
+        })
+        .collect();
+    let jack_events = router.process_sweep("jack", jack_flood, 10_000);
+    assert_eq!(
+        jack_events
+            .iter()
+            .filter(|e| e.state == AlertState::FloodSuppressed)
+            .count(),
+        1
+    );
+
+    // Evaluator "rosetta" must not be suppressed by "jack"'s flood window.
+    let rosetta_events = router.process_sweep(
+        "rosetta",
+        vec![make_finding(
+            "rosetta",
+            "ZONE_BREAK",
+            Severity::Critical,
+            "Z#9",
+            10_500,
+        )],
+        10_500,
+    );
+    assert_eq!(rosetta_events.len(), 1);
+    assert_eq!(rosetta_events[0].state, AlertState::Fired);
+    assert_eq!(router.active_count("rosetta"), 1);
+}
+
+#[test]
+fn test_alert_router_warn_to_critical_upgrade_survives_flood_recovery() {
+    let mut router = AlertRouter::new(AlertRouterConfig::default());
+
+    // Initial WARN on Z#1 plus 20 distinct CRITICAL findings filling jack's 60s flood budget.
+    let mut initial = vec![make_finding("jack", "DRIFT", Severity::Warn, "Z#1", 1_000)];
+    for i in 0..20 {
+        initial.push(make_finding(
+            "jack",
+            "SIGNAL_DROP",
+            Severity::Critical,
+            &format!("SIG-{i}"),
+            1_000,
+        ));
+    }
+    let e1 = router.process_sweep("jack", initial, 1_000);
+    assert_eq!(
+        e1.iter().filter(|e| e.state == AlertState::Fired).count(),
+        21
+    );
+
+    // Inside cooldown and flood window: Z#1 upgrades Warn -> Critical, blocked by flood breaker.
+    let mut second = vec![make_finding(
+        "jack",
+        "DRIFT",
+        Severity::Critical,
+        "Z#1",
+        10_000,
+    )];
+    for i in 0..20 {
+        second.push(make_finding(
+            "jack",
+            "SIGNAL_DROP",
+            Severity::Critical,
+            &format!("SIG-{i}"),
+            10_000,
+        ));
+    }
+    let e2 = router.process_sweep("jack", second, 10_000);
+    assert_eq!(e2.len(), 1);
+    assert_eq!(e2[0].state, AlertState::FloodSuppressed);
+
+    // After 60s flood window expires (at 62s, still inside 300s/900s cooldowns),
+    // Z#1's un-emitted Warn -> Critical upgrade must still emit Persisted immediately.
+    let mut third = vec![make_finding(
+        "jack",
+        "DRIFT",
+        Severity::Critical,
+        "Z#1",
+        62_000,
+    )];
+    for i in 0..20 {
+        third.push(make_finding(
+            "jack",
+            "SIGNAL_DROP",
+            Severity::Critical,
+            &format!("SIG-{i}"),
+            62_000,
+        ));
+    }
+    let e3 = router.process_sweep("jack", third, 62_000);
+    let z1_persisted: Vec<&AlertEvent> = e3
+        .iter()
+        .filter(|e| e.finding.entity_id == "Z#1" && e.state == AlertState::Persisted)
+        .collect();
+    assert_eq!(z1_persisted.len(), 1);
+    assert_eq!(z1_persisted[0].finding.severity, Severity::Critical);
+    assert_eq!(z1_persisted[0].hit_count, 3);
+}
+
+#[derive(Default)]
+struct TimestampedSink {
+    deliveries: Mutex<Vec<(AlertEvent, std::time::Instant)>>,
+}
+
+#[async_trait]
+impl AlertSink for TimestampedSink {
+    fn name(&self) -> &str {
+        "timestamped-sink"
+    }
+
+    async fn send(&self, alert: &AlertEvent) -> Result<(), EvalError> {
+        self.deliveries
+            .lock()
+            .unwrap()
+            .push((alert.clone(), std::time::Instant::now()));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_runner_dispatches_fast_evaluator_without_waiting_on_slow_sibling() {
+    let sink = Arc::new(TimestampedSink::default());
+    let store = Arc::new(RecordingStore::default());
+    let router = AlertRouter::new(AlertRouterConfig::default());
+
+    let mut runner = MasterRunner::new(router, vec![sink.clone()], store, 250);
+    runner.register(
+        Box::new(SlowEvaluator::new("slow-first", Duration::from_millis(400))),
+        Duration::from_secs(30),
+    );
+    let fast_finding = make_finding(
+        "fast-second",
+        "DRIFT",
+        Severity::Critical,
+        "NQ-1",
+        1_000_000,
+    );
+    runner.register(
+        Box::new(HealthyEvaluator::new(
+            "fast-second",
+            vec![fast_finding.clone()],
+        )),
+        Duration::from_secs(30),
+    );
+
+    let start = std::time::Instant::now();
+    let health = runner.run_once(1_000_000).await;
+
+    assert_eq!(health.len(), 2);
+    assert_eq!(health[0].name, "slow-first");
+    assert_eq!(health[0].status, EvaluatorStatus::Degraded);
+    assert_eq!(health[1].name, "fast-second");
+    assert_eq!(health[1].status, EvaluatorStatus::Healthy);
+
+    let deliveries = sink.deliveries.lock().unwrap();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].0.finding, fast_finding);
+    let delivery_delay = deliveries[0].1.duration_since(start);
+    assert!(
+        delivery_delay < Duration::from_millis(120),
+        "fast alert delivery waited {delivery_delay:?} for timed-out sibling"
+    );
+}
+
+enum ScriptStep {
+    Findings(Vec<Finding>),
+    Error(&'static str),
+    Sleep(Duration),
+}
+
+struct ScriptedEvaluator {
+    contract: BrickContract,
+    steps: std::collections::VecDeque<ScriptStep>,
+}
+
+impl ScriptedEvaluator {
+    fn new(name: &str, steps: Vec<ScriptStep>) -> Self {
+        Self {
+            contract: make_contract(name),
+            steps: steps.into(),
+        }
+    }
+}
+
+#[async_trait]
+impl SubEvaluator for ScriptedEvaluator {
+    fn name(&self) -> &str {
+        &self.contract.name
+    }
+
+    fn contract(&self) -> &BrickContract {
+        &self.contract
+    }
+
+    async fn evaluate(&mut self) -> Result<Vec<Finding>, EvalError> {
+        match self.steps.pop_front().expect("scripted step available") {
+            ScriptStep::Findings(findings) => Ok(findings),
+            ScriptStep::Error(msg) => Err(EvalError::Evaluator {
+                name: self.contract.name.clone(),
+                message: msg.to_string(),
+            }),
+            ScriptStep::Sleep(dur) => {
+                tokio::time::sleep(dur).await;
+                Ok(Vec::new())
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_runner_active_findings_matches_router_active_count_across_outcomes() {
+    let sink = Arc::new(RecordingSink::default());
+    let store = Arc::new(RecordingStore::default());
+    let router = AlertRouter::new(AlertRouterConfig::default());
+
+    let mut runner = MasterRunner::new(router, vec![sink], store, 40);
+    let warn_finding = make_finding("flaky", "LAG", Severity::Warn, "Z#1", 1_000);
+    let dup_warn = make_finding("flaky", "LAG", Severity::Warn, "Z#1", 1_000);
+    let info_finding = make_finding("flaky", "HEARTBEAT", Severity::Info, "Z#2", 1_000);
+
+    runner.register(
+        Box::new(ScriptedEvaluator::new(
+            "flaky",
+            vec![
+                ScriptStep::Findings(vec![warn_finding, dup_warn, info_finding]),
+                ScriptStep::Error("transient read error"),
+                ScriptStep::Sleep(Duration::from_millis(120)),
+                ScriptStep::Findings(Vec::new()),
+                ScriptStep::Findings(Vec::new()),
+                ScriptStep::Findings(Vec::new()),
+            ],
+        )),
+        Duration::from_secs(30),
+    );
+
+    // Sweep 1: 1 Warn + 1 dup Warn + 1 Info => router tracks 1 active alert.
+    let h1 = runner.run_once(1_000).await;
+    assert_eq!(h1[0].status, EvaluatorStatus::Healthy);
+    assert_eq!(h1[0].active_findings, 1);
+
+    // Sweep 2: Error preserves the 1 active finding count instead of zeroing.
+    let h2 = runner.run_once(2_000).await;
+    assert_eq!(h2[0].status, EvaluatorStatus::Unhealthy);
+    assert_eq!(h2[0].active_findings, 1);
+
+    // Sweep 3: Timeout preserves the 1 active finding count instead of zeroing.
+    let h3 = runner.run_once(3_000).await;
+    assert_eq!(h3[0].status, EvaluatorStatus::Degraded);
+    assert_eq!(h3[0].active_findings, 1);
+
+    // Sweeps 4-6: 3 clean sweeps resolve the active alert and drop active_findings to 0.
+    assert_eq!(runner.run_once(4_000).await[0].active_findings, 1);
+    assert_eq!(runner.run_once(5_000).await[0].active_findings, 1);
+    let h6 = runner.run_once(6_000).await;
+    assert_eq!(h6[0].status, EvaluatorStatus::Healthy);
+    assert_eq!(h6[0].active_findings, 0);
+}

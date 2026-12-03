@@ -37,6 +37,7 @@ impl Default for AlertRouterConfig {
 #[derive(Debug, Clone)]
 struct ActiveAlert {
     last_finding: Finding,
+    last_emitted_severity: Severity,
     hit_count: u32,
     last_emitted_ms: i64,
     clean_sweeps: u32,
@@ -48,7 +49,7 @@ struct ActiveAlert {
 pub struct AlertRouter {
     cfg: AlertRouterConfig,
     active: HashMap<String, HashMap<String, ActiveAlert>>,
-    critical_window: VecDeque<(i64, String)>,
+    critical_window: HashMap<String, VecDeque<i64>>,
     flood_tripped: HashSet<String>,
     clean_streak: HashMap<String, u32>,
 }
@@ -59,7 +60,7 @@ impl AlertRouter {
         Self {
             cfg,
             active: HashMap::new(),
-            critical_window: VecDeque::new(),
+            critical_window: HashMap::new(),
             flood_tripped: HashSet::new(),
             clean_streak: HashMap::new(),
         }
@@ -77,7 +78,7 @@ impl AlertRouter {
         findings: Vec<Finding>,
         now_ms: i64,
     ) -> Vec<AlertEvent> {
-        self.prune_critical_window(now_ms);
+        self.prune_critical_window(eval_name, now_ms);
 
         let mut events = Vec::new();
         let mut seen_in_sweep = HashSet::new();
@@ -132,14 +133,13 @@ impl AlertRouter {
         let cooldown_ms = self.cooldown_ms(finding.severity);
         let warn_escalate_hits = self.cfg.warn_escalate_hits;
 
-        let (prev_severity, hit_count, last_emitted_ms, escalated) = {
+        let (last_emitted_severity, hit_count, last_emitted_ms, escalated) = {
             let entry = self.active.get_mut(eval_name)?.get_mut(fp)?;
             entry.hit_count = entry.hit_count.saturating_add(1);
             entry.clean_sweeps = 0;
-            let prev_severity = entry.last_finding.severity;
             entry.last_finding = finding.clone();
             (
-                prev_severity,
+                entry.last_emitted_severity,
                 entry.hit_count,
                 entry.last_emitted_ms,
                 entry.escalated,
@@ -149,7 +149,7 @@ impl AlertRouter {
         let cooldown_elapsed = now_ms.saturating_sub(last_emitted_ms) >= cooldown_ms;
         let escalated_now =
             finding.severity == Severity::Warn && !escalated && hit_count >= warn_escalate_hits;
-        let severity_upgraded = finding.severity > prev_severity;
+        let severity_upgraded = finding.severity > last_emitted_severity;
 
         if !(cooldown_elapsed || escalated_now || severity_upgraded) {
             return None;
@@ -162,6 +162,7 @@ impl AlertRouter {
 
         if let Some(entry) = self.active.get_mut(eval_name).and_then(|m| m.get_mut(fp)) {
             entry.last_emitted_ms = now_ms;
+            entry.last_emitted_severity = finding.severity;
             if finding.severity == Severity::Warn && hit_count >= warn_escalate_hits {
                 entry.escalated = true;
             }
@@ -187,11 +188,13 @@ impl AlertRouter {
             return None;
         }
 
+        let severity = finding.severity;
         let eval_map = self.active.entry(eval_name.to_string()).or_default();
         eval_map.insert(
             fp,
             ActiveAlert {
                 last_finding: finding.clone(),
+                last_emitted_severity: severity,
                 hit_count: 1,
                 last_emitted_ms: now_ms,
                 clean_sweeps: 0,
@@ -255,32 +258,42 @@ impl AlertRouter {
         *streak = streak.saturating_add(1);
 
         if *streak >= self.cfg.clean_sweeps_to_resolve.max(1) {
-            self.critical_window.retain(|(_, ev)| ev != eval_name);
+            self.critical_window.remove(eval_name);
             self.flood_tripped.remove(eval_name);
             self.clean_streak.remove(eval_name);
         }
     }
 
-    fn prune_critical_window(&mut self, now_ms: i64) {
-        while let Some((ts_ms, _)) = self.critical_window.front() {
-            if now_ms.saturating_sub(*ts_ms) >= FLOOD_WINDOW_MS {
-                self.critical_window.pop_front();
+    fn prune_critical_window(&mut self, eval_name: &str, now_ms: i64) {
+        let Some(queue) = self.critical_window.get_mut(eval_name) else {
+            return;
+        };
+
+        while let Some(&ts_ms) = queue.front() {
+            if now_ms.saturating_sub(ts_ms) >= FLOOD_WINDOW_MS {
+                queue.pop_front();
             } else {
                 break;
             }
         }
 
-        if self.critical_window.len() < self.cfg.flood_critical_limit_60s {
-            self.flood_tripped.clear();
+        if queue.len() < self.cfg.flood_critical_limit_60s {
+            self.flood_tripped.remove(eval_name);
+        }
+        if queue.is_empty() {
+            self.critical_window.remove(eval_name);
         }
     }
 
     fn try_record_critical(&mut self, eval_name: &str, now_ms: i64) -> bool {
-        if self.critical_window.len() >= self.cfg.flood_critical_limit_60s {
+        let queue = self
+            .critical_window
+            .entry(eval_name.to_string())
+            .or_default();
+        if queue.len() >= self.cfg.flood_critical_limit_60s {
             return false;
         }
-        self.critical_window
-            .push_back((now_ms, eval_name.to_string()));
+        queue.push_back(now_ms);
         true
     }
 
