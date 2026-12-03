@@ -109,8 +109,11 @@ fn test_dsr_penalizes_multiple_trials_and_bootstrap_ci_brackets_mean() {
         s1.bootstrap_ci_95,
         s1.expectancy_pts
     );
-    assert!((0.0..=1.0).contains(&s1.bootstrap_p_val));
-    assert!(s1.bootstrap_p_val < 0.05);
+    assert!(
+        s1.bootstrap_p_val > 0.0 && s1.bootstrap_p_val < 0.05,
+        "expected p_val in (0.0, 0.05), got {}",
+        s1.bootstrap_p_val
+    );
 
     // Deterministic repeatability for the same seed.
     let s1_repeat = compute_scorecard(&samples, 1, 42);
@@ -154,6 +157,21 @@ fn test_empty_zero_variance_and_non_finite_samples_return_finite_values() {
     assert_eq!(single.n, 1);
     assert_eq!(single.dsr, 0.0);
     assert_eq!(single.sharpe, 0.0);
+    assert_eq!(single.bootstrap_p_val, 1.0);
+
+    // n = 2 positive trades must never report p_val == 0.0.
+    let pair = compute_scorecard(
+        &[sample(1_000, 1.0, 2.0, 0.5), sample(2_000, 2.0, 3.0, 0.5)],
+        1,
+        7,
+    );
+    assert_all_finite(&pair);
+    assert_eq!(pair.n, 2);
+    assert!(
+        pair.bootstrap_p_val > 0.0 && pair.bootstrap_p_val <= 1.0,
+        "n=2 bootstrap_p_val must be strictly positive, got {}",
+        pair.bootstrap_p_val
+    );
 
     let const_pos = vec![
         sample(1_000, 10.0, 12.0, 1.0),
@@ -167,6 +185,7 @@ fn test_empty_zero_variance_and_non_finite_samples_return_finite_values() {
     assert!((s_const.expectancy_pts - 10.0).abs() < 1e-12);
     assert_eq!(s_const.sharpe, 0.0);
     assert_eq!(s_const.dsr, 0.0);
+    assert_eq!(s_const.bootstrap_p_val, 1.0);
     assert!((s_const.bootstrap_ci_95.0 - 10.0).abs() < 1e-12);
     assert!((s_const.bootstrap_ci_95.1 - 10.0).abs() < 1e-12);
 

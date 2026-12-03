@@ -60,9 +60,8 @@ pub(crate) fn stationary_block_bootstrap(
 
     let nf = n as f64;
     let sample_mean = pnls.iter().sum::<f64>() / nf;
-    if n == 1 || pnls.iter().all(|&x| x == pnls[0]) {
-        let p_val = if sample_mean <= 0.0 { 1.0 } else { 0.0 };
-        return ((sample_mean, sample_mean), p_val);
+    if n < 2 || pnls.iter().all(|&x| x == pnls[0]) {
+        return ((sample_mean, sample_mean), 1.0);
     }
 
     let expected_block_len = nf.cbrt().round().clamp(1.0, nf);
@@ -95,7 +94,8 @@ pub(crate) fn stationary_block_bootstrap(
     boot_means.sort_by(f64::total_cmp);
     let ci_low = quantile(&boot_means, 0.025);
     let ci_high = quantile(&boot_means, 0.975);
-    let p_val = (null_ge_count as f64 / n_resamples as f64).clamp(0.0, 1.0);
+    // Phipson & Smyth (2010) Monte Carlo p-value: (count + 1) / (B + 1) is strictly > 0.0.
+    let p_val = ((null_ge_count + 1) as f64 / (n_resamples + 1) as f64).clamp(0.0, 1.0);
 
     ((ci_low, ci_high), p_val)
 }
@@ -105,7 +105,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_or_zero_resamples_fail_closed_with_p_val_one() {
+    fn empty_tiny_zero_var_and_general_bootstrap_never_return_zero_p_val() {
         let (ci_empty, p_empty) = stationary_block_bootstrap(&[], 42, 1_000);
         assert_eq!(ci_empty, (0.0, 0.0));
         assert_eq!(p_empty, 1.0);
@@ -113,5 +113,22 @@ mod tests {
         let (ci_zero, p_zero) = stationary_block_bootstrap(&[10.0, 20.0, 15.0], 42, 0);
         assert_eq!(ci_zero, (0.0, 0.0));
         assert_eq!(p_zero, 1.0);
+
+        // n = 1 must fail closed with p_val = 1.0 even when positive.
+        let (ci_one, p_one) = stationary_block_bootstrap(&[5.0], 42, 1_000);
+        assert_eq!(ci_one, (5.0, 5.0));
+        assert_eq!(p_one, 1.0);
+
+        // Identical positive samples (zero variance) must fail closed with p_val = 1.0.
+        let (ci_const, p_const) = stationary_block_bootstrap(&[18.0, 18.0, 18.0], 42, 1_000);
+        assert_eq!(ci_const, (18.0, 18.0));
+        assert_eq!(p_const, 1.0);
+
+        // n = 2 with positive mean must still have strictly positive p_val (> 0.0).
+        let (_ci_two, p_two) = stationary_block_bootstrap(&[1.0, 2.0], 42, 1_000);
+        assert!(
+            p_two > 0.0 && p_two <= 1.0,
+            "expected p_val in (0, 1], got {p_two}"
+        );
     }
 }

@@ -1154,3 +1154,151 @@ async fn test_runner_rejects_duplicate_names_runs_phases_in_order_and_exposes_ac
     assert_eq!(active[0].finding, p0_finding);
     assert_eq!(active[1].finding, p1_finding);
 }
+
+#[tokio::test]
+async fn test_runner_bounds_wall_time_with_20_alerts_and_hung_sink() {
+    let hung_sink = Arc::new(SlowSink {
+        delay: Duration::from_secs(5),
+    });
+    let healthy_sink = Arc::new(RecordingSink::default());
+    let store = Arc::new(RecordingStore::default());
+
+    let mut runner = MasterRunner::new(
+        AlertRouter::new(AlertRouterConfig::default()),
+        vec![hung_sink, healthy_sink.clone()],
+        store,
+        500,
+    )
+    .with_io_timeout_ms(50);
+
+    // 20 distinct Warn alerts (no flood cap) on phase 0 + 1 healthy alert on phase 1.
+    let burst: Vec<Finding> = (0..20)
+        .map(|i| {
+            make_finding(
+                "burst_eval",
+                "WARN_BURST",
+                Severity::Warn,
+                &format!("E-{i}"),
+                1_000,
+            )
+        })
+        .collect();
+    let p1_finding = make_finding("phase1_eval", "CHECK", Severity::Warn, "P1-0", 1_000);
+
+    runner
+        .register_in_phase(
+            0,
+            Box::new(HealthyEvaluator::new("burst_eval", burst)),
+            Duration::from_secs(15),
+        )
+        .unwrap();
+    runner
+        .register_in_phase(
+            1,
+            Box::new(HealthyEvaluator::new("phase1_eval", vec![p1_finding])),
+            Duration::from_secs(15),
+        )
+        .unwrap();
+
+    let start = std::time::Instant::now();
+    let health = runner.run_once(1_000).await;
+    let elapsed = start.elapsed();
+
+    // Without shared finalize deadline + sweep-level sink skip, 21 alerts * 50ms would exceed 1,050ms.
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "20 alerts + hung sink stalled run_once for {elapsed:?}"
+    );
+    assert_eq!(health.len(), 2);
+    assert_eq!(health[0].status, EvaluatorStatus::Degraded);
+    assert!(health[0]
+        .last_error
+        .as_deref()
+        .unwrap_or("")
+        .contains("timed out"));
+    // Phase 1 evaluator skipped the already-timed-out sink immediately instead of waiting again.
+    assert_eq!(health[1].status, EvaluatorStatus::Degraded);
+    assert!(health[1]
+        .last_error
+        .as_deref()
+        .unwrap_or("")
+        .contains("skipped after earlier timeout"));
+
+    // Healthy sibling sink received ALL 21 alerts despite the hung sink!
+    assert_eq!(healthy_sink.alerts.lock().unwrap().len(), 21);
+}
+
+struct FlakyStore {
+    hang_next: Arc<std::sync::atomic::AtomicBool>,
+    findings: Mutex<Vec<Finding>>,
+}
+
+#[async_trait]
+impl TelemetryStore for FlakyStore {
+    async fn record_findings(&self, findings: &[Finding]) -> Result<(), EvalError> {
+        if self.hang_next.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            return Ok(());
+        }
+        self.findings.lock().unwrap().extend_from_slice(findings);
+        Ok(())
+    }
+
+    async fn record_rosetta_transitions(&self, _rows: &[ZoneTransition]) -> Result<(), EvalError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_runner_retries_unpersisted_lifecycle_findings_after_transient_store_timeout() {
+    let hang_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let store = Arc::new(FlakyStore {
+        hang_next: Arc::clone(&hang_flag),
+        findings: Mutex::new(Vec::new()),
+    });
+    let sink = Arc::new(RecordingSink::default());
+
+    let mut runner = MasterRunner::new(
+        AlertRouter::new(AlertRouterConfig::default()),
+        vec![sink],
+        store.clone(),
+        500,
+    )
+    .with_io_timeout_ms(40)
+    .with_max_pending_findings(3);
+
+    let crit = make_finding("exec_eval", "SLIPPAGE", Severity::Critical, "D-99", 1_000);
+    runner
+        .register(
+            Box::new(HealthyEvaluator::new("exec_eval", vec![crit.clone()])),
+            Duration::from_secs(15),
+        )
+        .unwrap();
+
+    // Sweep 1 (0s): Fired alert hits store timeout -> buffered for retry, status Degraded.
+    let h1 = runner.run_once(1_000).await;
+    assert_eq!(h1[0].status, EvaluatorStatus::Degraded);
+    assert_eq!(store.findings.lock().unwrap().len(), 0);
+
+    // Sweep 2 (15s, still inside 300s cooldown, store still hung): stays Degraded, still buffered.
+    let h2 = runner.run_once(16_000).await;
+    assert_eq!(h2[0].status, EvaluatorStatus::Degraded);
+    assert_eq!(store.findings.lock().unwrap().len(), 0);
+
+    // Store recovers before Sweep 3 (30s, still inside 300s cooldown so router emits 0 new alerts!):
+    // runner MUST flush the buffered Fired row and return Healthy!
+    hang_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+    let h3 = runner.run_once(31_000).await;
+    assert_eq!(h3[0].status, EvaluatorStatus::Healthy);
+    assert!(h3[0].last_error.is_none());
+    {
+        let persisted = store.findings.lock().unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0], crit);
+    }
+
+    // Sweep 4 (45s): retry buffer drained, cooldown suppresses -> zero duplicate writes.
+    let h4 = runner.run_once(46_000).await;
+    assert_eq!(h4[0].status, EvaluatorStatus::Healthy);
+    assert_eq!(store.findings.lock().unwrap().len(), 1);
+}

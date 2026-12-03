@@ -203,12 +203,32 @@ fn test_tearsheet_handles_empty_flat_and_non_finite_data() {
     ts.rosetta_lag_pts = vec![3.0, 3.0, f64::INFINITY];
     ts.brick_contracts[0].name = "<brick&1>".to_owned();
     ts.tool_accuracy[0].tool_name = "tool\"quote\"".to_owned();
+    ts.tool_accuracy.push(ToolAccuracyRow {
+        actor: "desk-agent".to_owned(),
+        tool_name: "nan_acc_tool".to_owned(),
+        calls_24h: 3,
+        accuracy_pct: Some(f64::NAN),
+        p95_latency_ms: 4.0,
+        error_rate_pct: 0.0,
+    });
+    ts.tool_accuracy.push(ToolAccuracyRow {
+        actor: "desk-agent".to_owned(),
+        tool_name: "inf_acc_tool".to_owned(),
+        calls_24h: 3,
+        accuracy_pct: Some(f64::INFINITY),
+        p95_latency_ms: 4.0,
+        error_rate_pct: 0.0,
+    });
 
     let html = render_html_tearsheet(&ts);
     assert_eq!(html.matches("<svg ").count(), 4);
     assert!(html.contains("&lt;brick&amp;1&gt;"));
     assert!(html.contains("tool&quot;quote&quot;"));
     assert!(!html.contains("NaN"));
+    assert!(
+        !html.contains("N/A%"),
+        "non-finite accuracy must render N/A without %"
+    );
 
     let empty = TearsheetData {
         title: "Empty".to_owned(),

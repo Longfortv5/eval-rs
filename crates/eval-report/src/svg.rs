@@ -332,8 +332,8 @@ fn render_tool_rows(rows: &[ToolAccuracyRow]) -> String {
     let mut out = String::new();
     for row in rows {
         let accuracy_cell = match row.accuracy_pct {
-            Some(v) => format!("{}%", fmt_num(v, 1)),
-            None => "N/A".to_owned(),
+            Some(v) if v.is_finite() => format!("{}%", fmt_num(v, 1)),
+            _ => "N/A".to_owned(),
         };
         let _ = write!(
             out,
