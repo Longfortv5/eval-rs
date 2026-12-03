@@ -2,6 +2,7 @@
 
 #![deny(missing_docs)]
 
+pub mod hud;
 pub mod server;
 pub mod svg;
 
@@ -9,6 +10,7 @@ use eval_core::{EvaluatorHealth, Finding};
 use eval_stats::ScorecardStats;
 use serde::{Deserialize, Serialize};
 
+pub use hud::{build_hud_snapshot, render_hud_html, HudBox, HudFinding, HudSnapshot, HudStatus};
 pub use server::build_router;
 pub use svg::render_html_tearsheet;
 
@@ -82,4 +84,19 @@ pub struct ReportState {
     pub signals_summary: serde_json::Value,
     /// Optional pre-rendered tearsheet data for `GET /tearsheet`.
     pub tearsheet: Option<TearsheetData>,
+    /// Currently unresolved live alert findings.
+    #[serde(default)]
+    pub active_findings: Vec<Finding>,
+    /// Structured summary of spatial wall and magnet vision telemetry.
+    #[serde(default)]
+    pub spatial_summary: serde_json::Value,
+    /// Structured summary of alert routing sinks, sessions, and market guards.
+    #[serde(default)]
+    pub alert_routing_summary: serde_json::Value,
+    /// Structured summary of runtime health (sweep latency, RSS, uptime).
+    #[serde(default)]
+    pub runtime_summary: serde_json::Value,
+    /// Structured summary of execution audit checks and filter counterfactuals.
+    #[serde(default)]
+    pub exec_summary: serde_json::Value,
 }
