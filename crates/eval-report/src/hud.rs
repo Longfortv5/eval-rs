@@ -1015,6 +1015,66 @@ pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
         findings: Vec::new(),
     };
 
+    // ── Box 9: Jack Infinity Live (Hydrogen High) ────────────────────────────
+    let ji = &state.jack_infinity_summary;
+    let ji_present = ji.is_object() && !ji.as_object().is_some_and(serde_json::Map::is_empty);
+    let romeo_detached = val_bool(ji, "romeo_detached", true);
+    let rap_exec = val_bool(ji, "rap_exec", false);
+    let rap_8988_ok = val_bool(ji, "rap_8988_ok", false);
+    let open_fds = ji.get("open_fds").and_then(Value::as_u64).unwrap_or(0);
+    let fallback_req = val_bool(ji, "fallback_required", false);
+    let profit_protect = val_bool(ji, "profit_protect", false);
+    let pauses_count = ji
+        .get("supervisor_pauses")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+
+    let mut ji_reasons = Vec::new();
+    if ji_present && rap_exec && !romeo_detached {
+        ji_reasons.push("ROMEO_CONFLICT: reverse:romeo:enabled=1 while JACK RAP live".to_owned());
+    }
+    if ji_present && open_fds >= 500 {
+        ji_reasons.push(format!("FD leak detected: open_fds={open_fds} >= 500"));
+    }
+    if ji_present && rap_exec && !rap_8988_ok {
+        ji_reasons.push("RAP :8988 callback server unreachable".to_owned());
+    }
+    if fallback_req {
+        ji_reasons.push(
+            "Core sensor quarantined: Agentic Fallback (>=2 healthy sources) active".to_owned(),
+        );
+    }
+    if pauses_count > 0 {
+        ji_reasons.push(format!(
+            "{pauses_count} expiring supervisor pause(s) active"
+        ));
+    }
+
+    let (ji_raw_status, ji_raw_badge) = if !ji_present {
+        (HudStatus::Slate, "IDLE".to_owned())
+    } else if (rap_exec && !romeo_detached) || open_fds >= 500 || (rap_exec && !rap_8988_ok) {
+        (HudStatus::Red, "BROKEN".to_owned())
+    } else if fallback_req || pauses_count > 0 {
+        (HudStatus::Amber, "FALLBACK".to_owned())
+    } else if profit_protect {
+        (HudStatus::Green, "TARGET HIT".to_owned())
+    } else {
+        (HudStatus::Green, "HEALTHY".to_owned())
+    };
+    let (ji_status, ji_badge) = apply_stale_downgrade(ji_raw_status, ji_raw_badge, is_sweep_stale);
+
+    let box_jack_infinity = HudBox {
+        id: "jack_infinity".to_owned(),
+        index: 9,
+        title: "Jack Infinity Live (Hydrogen High)".to_owned(),
+        subtitle: "ST4.JACK.INFINITY".to_owned(),
+        status: ji_status,
+        badge: ji_badge,
+        reasons: ji_reasons,
+        metrics: ji.clone(),
+        findings: Vec::new(),
+    };
+
     let boxes = vec![
         box_overview,
         box_spatial,
@@ -1024,6 +1084,7 @@ pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
         box_exec,
         box_routing,
         box_runtime,
+        box_jack_infinity,
     ];
 
     let broken_count = boxes.iter().filter(|b| b.status == HudStatus::Red).count();
@@ -1046,7 +1107,7 @@ pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
     } else if warn_count > 0 {
         (HudStatus::Amber, "WARNINGS ACTIVE".to_owned())
     } else if healthy_count > 0 {
-        (HudStatus::Green, "ALL 8 SYSTEMS HEALTHY".to_owned())
+        (HudStatus::Green, "ALL 9 SYSTEMS HEALTHY".to_owned())
     } else {
         (HudStatus::Slate, "IDLE — AWAITING TELEMETRY".to_owned())
     };
@@ -2162,6 +2223,65 @@ html, body {
         links.appendChild(a);
       });
       body.appendChild(links);
+      return body;
+    }
+
+    if (box.id === "jack_infinity") {
+      if (!m || Object.keys(m).length === 0) {
+        body.appendChild(el("div", "muted-note", "Awaiting Jack Infinity telemetry."));
+        return body;
+      }
+      const nq = m.nq && typeof m.nq === "object" ? m.nq : {};
+      const dax = m.dax && typeof m.dax === "object" ? m.dax : {};
+      const modelName = m.model || nq.model || dax.model || "gemini-4-hydrogen-high";
+      const stake = finiteNum(m.jack_stake_gbp) !== null ? m.jack_stake_gbp : 0.01;
+      const dailyPts = finiteNum(m.daily_pnl_pts) !== null ? m.daily_pnl_pts : 0.0;
+      const goalPts = finiteNum(m.daily_target_pts) !== null ? m.daily_target_pts : 100.0;
+
+      const kvs = el("div", "kv-grid cols-3");
+      kvs.appendChild(kv("Brain", String(modelName).replace("gemini-4-", "")));
+      kvs.appendChild(kv("Live Stake", "\u00a3" + fmtNum(stake, 2) + "/pt"));
+      kvs.appendChild(kv("Day NQ+DAX", (dailyPts >= 0 ? "+" : "") + fmtNum(dailyPts, 1) + " / +" + fmtNum(goalPts, 0) + "pt"));
+      body.appendChild(kvs);
+
+      [["NQ", nq], ["DAX", dax]].forEach((pair) => {
+        const sym = pair[0];
+        const info = pair[1];
+        const cw = Math.max(finiteNum(info.context_window) || 48000, 1);
+        const tok = finiteNum(info.last_tokens) || 0;
+        const pct = Math.min(100, Math.max(0, (tok / cw) * 100));
+        const cmp = finiteNum(info.compactions) || 0;
+        const mw = el("div", "meter-wrap");
+        const mh = el("div", "meter-head");
+        mh.appendChild(el("span", "", sym + " Context (cmp " + String(cmp) + ")"));
+        mh.appendChild(el("span", "", String(tok) + " / " + String(cw) + " (" + pct.toFixed(0) + "%)"));
+        mw.appendChild(mh);
+        const mt = el("div", "meter-track");
+        const mf = el("div", "meter-fill " + (pct >= 75 ? "st-AMBER" : "st-GREEN"));
+        mf.style.width = pct.toFixed(1) + "%";
+        mt.appendChild(mf);
+        mw.appendChild(mt);
+        body.appendChild(mw);
+      });
+
+      const pills = el("div", "pill-row");
+      const rapOk = !!m.rap_8988_ok;
+      pills.appendChild(el("span", "mini-pill " + (rapOk ? "st-GREEN" : "st-RED"), rapOk ? "RAP :8988 OK" : "RAP :8988 DOWN"));
+      const fds = finiteNum(m.open_fds) || 0;
+      pills.appendChild(el("span", "mini-pill " + (fds < 200 ? "st-GREEN" : fds < 500 ? "st-AMBER" : "st-RED"), "FDs " + String(fds)));
+      pills.appendChild(el("span", "mini-pill " + (m.romeo_detached ? "st-GREEN" : "st-RED"), m.romeo_detached ? "ROMEO DETACHED" : "ROMEO CONFLICT"));
+      if (m.profit_protect) {
+        pills.appendChild(el("span", "mini-pill st-GREEN", "PROFIT-PROTECT (+100pt)"));
+      }
+      const qSrcs = Array.isArray(m.quarantined_sources) ? m.quarantined_sources : [];
+      if (qSrcs.length > 0) {
+        pills.appendChild(el("span", "mini-pill st-AMBER", "QUARANTINED: " + qSrcs.join(",")));
+      }
+      const pauses = Array.isArray(m.supervisor_pauses) ? m.supervisor_pauses : [];
+      if (pauses.length > 0) {
+        pills.appendChild(el("span", "mini-pill st-AMBER", "PAUSES: " + String(pauses.length)));
+      }
+      body.appendChild(pills);
       return body;
     }
 

@@ -108,4 +108,7 @@ pub struct ReportState {
     /// Structured summary of execution audit checks (`self_hedge_active`, `same_zone_stack_active`, `slippage_critical_active`, `family_bleed_active`) and filter counterfactuals.
     #[serde(default)]
     pub exec_summary: serde_json::Value,
+    /// Structured summary for Box 9: Jack Infinity Live (Hydrogen High, RAP :8988, £0.50/pt, +100pt target).
+    #[serde(default)]
+    pub jack_infinity_summary: serde_json::Value,
 }

@@ -322,6 +322,19 @@ async fn test_hud_routes_return_200_with_security_headers_and_zero_external_asse
             "uptime_s": 3600,
             "zero_exec_authority": true
         }),
+        jack_infinity_summary: serde_json::json!({
+            "model": "gemini-4-hydrogen-high",
+            "jack_stake_gbp": 0.50,
+            "daily_pnl_pts": 42.5,
+            "daily_target_pts": 100.0,
+            "profit_protect": false,
+            "romeo_detached": true,
+            "rap_exec": true,
+            "rap_8988_ok": true,
+            "open_fds": 84,
+            "fallback_required": false,
+            "supervisor_pauses": []
+        }),
         ..ReportState::default()
     }));
 
@@ -408,10 +421,10 @@ async fn test_hud_routes_return_200_with_security_headers_and_zero_external_asse
         .expect("body")
         .to_bytes();
     let snap: HudSnapshot = serde_json::from_slice(&body).expect("valid HudSnapshot JSON");
-    assert_eq!(snap.boxes.len(), 8);
+    assert_eq!(snap.boxes.len(), 9);
     assert_eq!(snap.overall_status, HudStatus::Green);
-    assert_eq!(snap.verdict_label, "ALL 8 SYSTEMS HEALTHY");
-    assert_eq!(snap.healthy_count, 8);
+    assert_eq!(snap.verdict_label, "ALL 9 SYSTEMS HEALTHY");
+    assert_eq!(snap.healthy_count, 9);
     assert_eq!(snap.broken_count, 0);
     assert_eq!(snap.warn_count, 0);
 
