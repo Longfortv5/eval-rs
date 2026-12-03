@@ -104,7 +104,7 @@ fn safe_div(num: f64, den: f64) -> f64 {
 /// Non-finite `pnl_pts` samples are filtered out before evaluation, and valid
 /// samples are sorted chronologically by `ts_ms` so path-dependent drawdown and
 /// block-bootstrap metrics are order-independent. Empty inputs return finite
-/// `0.0` defaults without `NaN` or `Inf`.
+/// defaults with `bootstrap_p_val = 1.0` (fail-closed) without `NaN` or `Inf`.
 pub fn compute_scorecard(
     samples: &[TradeSample],
     trial_count_n: usize,
@@ -126,7 +126,7 @@ pub fn compute_scorecard(
             mfe_capture_ratio: 0.0,
             dsr: 0.0,
             bootstrap_ci_95: (0.0, 0.0),
-            bootstrap_p_val: 0.0,
+            bootstrap_p_val: 1.0,
             trial_count_n: clamped_trials,
         };
     }
@@ -241,13 +241,59 @@ pub fn brier_score(preds: &[(f64, bool)]) -> f64 {
     }
 }
 
-/// Generates `(train_indices, test_indices)` pairs for purged walk-forward validation.
+/// Generates strictly causal `(train_indices, test_indices)` pairs for purged walk-forward validation.
+///
+/// Sorts sample indices chronologically by `timestamps_ms`, partitions them into
+/// `splits` contiguous test blocks, and includes in each training fold ONLY strictly
+/// prior indices whose timestamp satisfies `ts < test_min_ts - embargo_ms` (zero future leakage).
+/// Returns an empty `Vec` when `splits <= 1` or `timestamps_ms.len() < splits`.
+pub fn purged_walk_forward_indices(
+    timestamps_ms: &[i64],
+    embargo_ms: i64,
+    splits: usize,
+) -> Vec<(Vec<usize>, Vec<usize>)> {
+    let n = timestamps_ms.len();
+    if splits <= 1 || n < splits {
+        return Vec::new();
+    }
+
+    let embargo = embargo_ms.max(0);
+    let mut sorted_indices: Vec<usize> = (0..n).collect();
+    sorted_indices.sort_by_key(|&i| timestamps_ms[i]);
+
+    let base = n / splits;
+    let rem = n % splits;
+
+    let mut folds = Vec::with_capacity(splits);
+    let mut start = 0;
+    for split_idx in 0..splits {
+        let len = base + usize::from(split_idx < rem);
+        let end = start + len;
+        let test = sorted_indices[start..end].to_vec();
+
+        let test_min_ts = timestamps_ms[test[0]];
+        let purge_start = test_min_ts.saturating_sub(embargo);
+
+        let train: Vec<usize> = sorted_indices
+            .iter()
+            .copied()
+            .filter(|&idx| timestamps_ms[idx] < purge_start)
+            .collect();
+
+        folds.push((train, test));
+        start = end;
+    }
+
+    folds
+}
+
+/// Generates bidirectional `(train_indices, test_indices)` pairs for purged K-fold cross-validation.
 ///
 /// Sorts sample indices chronologically by `timestamps_ms`, partitions them into
 /// `splits` contiguous test blocks, and removes from each training fold any index
 /// whose timestamp falls inside `[test_min_ts - embargo_ms, test_max_ts + embargo_ms]`.
 /// Returns an empty `Vec` when `splits <= 1` or `timestamps_ms.len() < splits`.
-pub fn purged_walk_forward_indices(
+pub fn purged_kfold_indices(
     timestamps_ms: &[i64],
     embargo_ms: i64,
     splits: usize,

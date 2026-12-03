@@ -57,14 +57,24 @@ fn sample_tearsheet() -> TearsheetData {
             findings_24h: 1,
             notes: "Flip lag within <budget> & normal".to_owned(),
         }],
-        tool_accuracy: vec![ToolAccuracyRow {
-            actor: "desk-agent".to_owned(),
-            tool_name: "query_levels".to_owned(),
-            calls_24h: 140,
-            accuracy_pct: 97.8,
-            p95_latency_ms: 18.4,
-            error_rate_pct: 0.7,
-        }],
+        tool_accuracy: vec![
+            ToolAccuracyRow {
+                actor: "desk-agent".to_owned(),
+                tool_name: "query_levels".to_owned(),
+                calls_24h: 140,
+                accuracy_pct: Some(97.8),
+                p95_latency_ms: 18.4,
+                error_rate_pct: 0.7,
+            },
+            ToolAccuracyRow {
+                actor: "desk-agent".to_owned(),
+                tool_name: "unscored_tool".to_owned(),
+                calls_24h: 12,
+                accuracy_pct: None,
+                p95_latency_ms: 9.2,
+                error_rate_pct: 0.0,
+            },
+        ],
         rosetta_lag_pts: vec![1.2, 2.5, 3.8, 1.9, 6.4, 2.1, 4.0],
         findings: vec![Finding::new(
             "rosetta_eval",
@@ -95,6 +105,14 @@ async fn test_tearsheet_renders_svg_and_http_routes_return_200() {
     assert!(
         html.contains("Tool Accuracy"),
         "expected Tool Accuracy section"
+    );
+    assert!(
+        html.contains("<td>97.8%</td>"),
+        "expected formatted Some(accuracy_pct) cell"
+    );
+    assert!(
+        html.contains("<td>N/A</td>"),
+        "expected N/A cell when accuracy_pct is None"
     );
     assert!(
         !html.contains("<script src="),

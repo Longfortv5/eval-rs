@@ -215,7 +215,7 @@ fn test_alert_router_dedup_escalation_and_resolution() {
     assert_eq!(cfg.critical_cooldown_s, 300);
     assert_eq!(cfg.warn_escalate_hits, 3);
     assert_eq!(cfg.clean_sweeps_to_resolve, 3);
-    assert_eq!(cfg.flood_critical_limit_60s, 20);
+    assert_eq!(cfg.flood_critical_limit_60s, 10);
 
     let mut router = AlertRouter::new(cfg);
 
@@ -312,7 +312,7 @@ fn test_alert_router_dedup_escalation_and_resolution() {
 fn test_alert_router_flood_circuit_breaker_and_recovery() {
     let mut router = AlertRouter::new(AlertRouterConfig::default());
 
-    let batch: Vec<Finding> = (0..25)
+    let batch: Vec<Finding> = (0..15)
         .map(|i| {
             make_finding(
                 "jack",
@@ -334,14 +334,14 @@ fn test_alert_router_flood_circuit_breaker_and_recovery() {
         .filter(|e| e.state == AlertState::FloodSuppressed)
         .collect();
 
-    assert_eq!(fired_count, 20);
+    assert_eq!(fired_count, 10);
     assert_eq!(flood_events.len(), 1);
     assert_eq!(flood_events[0].hit_count, 5);
-    assert_eq!(events.len(), 21);
+    assert_eq!(events.len(), 11);
 
-    // Ongoing flood with existing 20 findings + a 26th distinct critical inside 60s
+    // Ongoing flood with existing 10 findings + an 11th distinct critical inside 60s
     // stays suppressed and does not duplicate FloodSuppressed alerts.
-    let mut ongoing: Vec<Finding> = (0..20)
+    let mut ongoing: Vec<Finding> = (0..10)
         .map(|i| {
             make_finding(
                 "jack",
@@ -366,7 +366,7 @@ fn test_alert_router_flood_circuit_breaker_and_recovery() {
     assert!(router.process_sweep("jack", vec![], 30_000).is_empty());
     assert!(router.process_sweep("jack", vec![], 40_000).is_empty());
     let resolved = router.process_sweep("jack", vec![], 50_000);
-    assert_eq!(resolved.len(), 20);
+    assert_eq!(resolved.len(), 10);
     assert!(resolved.iter().all(|e| e.state == AlertState::Resolved));
 
     // New CRITICAL after clean-sweep recovery fires normally.
@@ -456,25 +456,33 @@ async fn test_runner_isolates_panicking_sub_evaluator() {
     let mut runner = MasterRunner::new(router, vec![sink.clone()], store.clone(), 50);
 
     let healthy_finding = make_finding("healthy", "DRIFT", Severity::Critical, "NQ-1", 1_000_000);
-    runner.register(
-        Box::new(PanickingEvaluator::new("panicker")),
-        Duration::from_secs(30),
-    );
-    runner.register(
-        Box::new(HealthyEvaluator::new(
-            "healthy",
-            vec![healthy_finding.clone()],
-        )),
-        Duration::from_secs(30),
-    );
-    runner.register(
-        Box::new(SlowEvaluator::new("slow", Duration::from_millis(200))),
-        Duration::from_secs(30),
-    );
-    runner.register(
-        Box::new(ErrorEvaluator::new("errored")),
-        Duration::from_secs(30),
-    );
+    runner
+        .register(
+            Box::new(PanickingEvaluator::new("panicker")),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+    runner
+        .register(
+            Box::new(HealthyEvaluator::new(
+                "healthy",
+                vec![healthy_finding.clone()],
+            )),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+    runner
+        .register(
+            Box::new(SlowEvaluator::new("slow", Duration::from_millis(200))),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+    runner
+        .register(
+            Box::new(ErrorEvaluator::new("errored")),
+            Duration::from_secs(30),
+        )
+        .unwrap();
 
     let health = runner.run_once(1_000_000).await;
     assert_eq!(health.len(), 4);
@@ -536,10 +544,12 @@ async fn test_runner_degrades_on_sink_failure_without_dropping_other_sinks() {
     );
 
     let finding = make_finding("healthy", "DRIFT", Severity::Warn, "NQ-1", 1_000_000);
-    runner.register(
-        Box::new(HealthyEvaluator::new("healthy", vec![finding.clone()])),
-        Duration::from_secs(30),
-    );
+    runner
+        .register(
+            Box::new(HealthyEvaluator::new("healthy", vec![finding.clone()])),
+            Duration::from_secs(30),
+        )
+        .unwrap();
 
     let health = runner.run_once(1_000_000).await;
     assert_eq!(health.len(), 1);
@@ -600,9 +610,9 @@ fn test_alert_router_multi_evaluator_flood_isolation() {
 fn test_alert_router_warn_to_critical_upgrade_survives_flood_recovery() {
     let mut router = AlertRouter::new(AlertRouterConfig::default());
 
-    // Initial WARN on Z#1 plus 20 distinct CRITICAL findings filling jack's 60s flood budget.
+    // Initial WARN on Z#1 plus 10 distinct CRITICAL findings filling jack's 60s flood budget.
     let mut initial = vec![make_finding("jack", "DRIFT", Severity::Warn, "Z#1", 1_000)];
-    for i in 0..20 {
+    for i in 0..10 {
         initial.push(make_finding(
             "jack",
             "SIGNAL_DROP",
@@ -614,7 +624,7 @@ fn test_alert_router_warn_to_critical_upgrade_survives_flood_recovery() {
     let e1 = router.process_sweep("jack", initial, 1_000);
     assert_eq!(
         e1.iter().filter(|e| e.state == AlertState::Fired).count(),
-        21
+        11
     );
 
     // Inside cooldown and flood window: Z#1 upgrades Warn -> Critical, blocked by flood breaker.
@@ -625,7 +635,7 @@ fn test_alert_router_warn_to_critical_upgrade_survives_flood_recovery() {
         "Z#1",
         10_000,
     )];
-    for i in 0..20 {
+    for i in 0..10 {
         second.push(make_finding(
             "jack",
             "SIGNAL_DROP",
@@ -647,7 +657,7 @@ fn test_alert_router_warn_to_critical_upgrade_survives_flood_recovery() {
         "Z#1",
         62_000,
     )];
-    for i in 0..20 {
+    for i in 0..10 {
         third.push(make_finding(
             "jack",
             "SIGNAL_DROP",
@@ -693,10 +703,12 @@ async fn test_runner_dispatches_fast_evaluator_without_waiting_on_slow_sibling()
     let router = AlertRouter::new(AlertRouterConfig::default());
 
     let mut runner = MasterRunner::new(router, vec![sink.clone()], store, 250);
-    runner.register(
-        Box::new(SlowEvaluator::new("slow-first", Duration::from_millis(400))),
-        Duration::from_secs(30),
-    );
+    runner
+        .register(
+            Box::new(SlowEvaluator::new("slow-first", Duration::from_millis(400))),
+            Duration::from_secs(30),
+        )
+        .unwrap();
     let fast_finding = make_finding(
         "fast-second",
         "DRIFT",
@@ -704,13 +716,15 @@ async fn test_runner_dispatches_fast_evaluator_without_waiting_on_slow_sibling()
         "NQ-1",
         1_000_000,
     );
-    runner.register(
-        Box::new(HealthyEvaluator::new(
-            "fast-second",
-            vec![fast_finding.clone()],
-        )),
-        Duration::from_secs(30),
-    );
+    runner
+        .register(
+            Box::new(HealthyEvaluator::new(
+                "fast-second",
+                vec![fast_finding.clone()],
+            )),
+            Duration::from_secs(30),
+        )
+        .unwrap();
 
     let start = std::time::Instant::now();
     let health = runner.run_once(1_000_000).await;
@@ -787,20 +801,22 @@ async fn test_runner_active_findings_matches_router_active_count_across_outcomes
     let dup_warn = make_finding("flaky", "LAG", Severity::Warn, "Z#1", 1_000);
     let info_finding = make_finding("flaky", "HEARTBEAT", Severity::Info, "Z#2", 1_000);
 
-    runner.register(
-        Box::new(ScriptedEvaluator::new(
-            "flaky",
-            vec![
-                ScriptStep::Findings(vec![warn_finding, dup_warn, info_finding]),
-                ScriptStep::Error("transient read error"),
-                ScriptStep::Sleep(Duration::from_millis(120)),
-                ScriptStep::Findings(Vec::new()),
-                ScriptStep::Findings(Vec::new()),
-                ScriptStep::Findings(Vec::new()),
-            ],
-        )),
-        Duration::from_secs(30),
-    );
+    runner
+        .register(
+            Box::new(ScriptedEvaluator::new(
+                "flaky",
+                vec![
+                    ScriptStep::Findings(vec![warn_finding, dup_warn, info_finding]),
+                    ScriptStep::Error("transient read error"),
+                    ScriptStep::Sleep(Duration::from_millis(120)),
+                    ScriptStep::Findings(Vec::new()),
+                    ScriptStep::Findings(Vec::new()),
+                    ScriptStep::Findings(Vec::new()),
+                ],
+            )),
+            Duration::from_secs(30),
+        )
+        .unwrap();
 
     // Sweep 1: 1 Warn + 1 dup Warn + 1 Info => router tracks 1 active alert.
     let h1 = runner.run_once(1_000).await;
@@ -823,4 +839,318 @@ async fn test_runner_active_findings_matches_router_active_count_across_outcomes
     let h6 = runner.run_once(6_000).await;
     assert_eq!(h6[0].status, EvaluatorStatus::Healthy);
     assert_eq!(h6[0].active_findings, 0);
+}
+
+#[test]
+fn test_router_collapses_duplicate_intra_sweep_fingerprints_by_max_severity() {
+    let mut router = AlertRouter::new(AlertRouterConfig::default());
+
+    // Same fingerprint emitted as Info, Warn, then Critical -> must collapse to Critical.
+    let events = router.process_sweep(
+        "spatial",
+        vec![
+            make_finding("spatial", "DRIFT", Severity::Info, "Z#7", 1_000),
+            make_finding("spatial", "DRIFT", Severity::Warn, "Z#7", 1_000),
+            make_finding("spatial", "DRIFT", Severity::Critical, "Z#7", 1_000),
+            make_finding("spatial", "DRIFT", Severity::Warn, "Z#7", 1_000),
+        ],
+        1_000,
+    );
+
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].state, AlertState::Fired);
+    assert_eq!(events[0].finding.severity, Severity::Critical);
+    assert_eq!(router.active_count("spatial"), 1);
+
+    let active = router.active_alerts();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].finding.severity, Severity::Critical);
+    assert_eq!(active[0].state, AlertState::Fired);
+}
+
+#[tokio::test]
+async fn test_runner_dedup_prevents_write_amplification_and_supports_info_policy() {
+    let sink = Arc::new(RecordingSink::default());
+    let store = Arc::new(RecordingStore::default());
+    let router = AlertRouter::new(AlertRouterConfig::default());
+
+    let mut runner = MasterRunner::new(router, vec![sink.clone()], store.clone(), 200);
+    let warn = make_finding("rosetta", "STALE", Severity::Warn, "Z#1", 1_000);
+    let info = make_finding("rosetta", "HEARTBEAT", Severity::Info, "H#1", 1_000);
+
+    runner
+        .register(
+            Box::new(ScriptedEvaluator::new(
+                "rosetta",
+                vec![
+                    ScriptStep::Findings(vec![warn.clone(), info.clone()]),
+                    ScriptStep::Findings(vec![warn.clone()]),
+                    ScriptStep::Findings(vec![warn.clone()]),
+                    ScriptStep::Findings(vec![warn.clone()]),
+                    ScriptStep::Findings(Vec::new()),
+                    ScriptStep::Findings(Vec::new()),
+                    ScriptStep::Findings(Vec::new()),
+                ],
+            )),
+            Duration::from_secs(15),
+        )
+        .unwrap();
+
+    // Sweep 1: Fired -> persisted once (Info omitted by default).
+    runner.run_once(1_000).await;
+    assert_eq!(store.findings.lock().unwrap().len(), 1);
+
+    // Sweep 2 (15s later, inside 900s cooldown): suppressed -> NOT persisted (zero write amplification!).
+    runner.run_once(16_000).await;
+    assert_eq!(store.findings.lock().unwrap().len(), 1);
+
+    // Sweep 3 (3rd hit): escalated to Persisted -> persisted (+1 => 2).
+    runner.run_once(31_000).await;
+    assert_eq!(store.findings.lock().unwrap().len(), 2);
+
+    // Sweep 4 (inside cooldown after escalation): suppressed -> NOT persisted (still 2).
+    runner.run_once(46_000).await;
+    assert_eq!(store.findings.lock().unwrap().len(), 2);
+
+    // Sweeps 5-7 (3 clean sweeps): Resolved emitted on sweep 7 -> persisted (+1 => 3).
+    runner.run_once(61_000).await;
+    runner.run_once(76_000).await;
+    assert_eq!(store.findings.lock().unwrap().len(), 2);
+    runner.run_once(91_000).await;
+    assert_eq!(store.findings.lock().unwrap().len(), 3);
+
+    // Optional Info policy: persists Info findings when enabled while still suppressing Warn repeats.
+    let store_info = Arc::new(RecordingStore::default());
+    let mut runner_info = MasterRunner::new(
+        AlertRouter::new(AlertRouterConfig::default()),
+        vec![],
+        store_info.clone(),
+        200,
+    )
+    .with_persist_info_findings(true);
+    runner_info
+        .register(
+            Box::new(HealthyEvaluator::new("rosetta", vec![warn, info])),
+            Duration::from_secs(15),
+        )
+        .unwrap();
+    runner_info.run_once(1_000).await;
+    assert_eq!(store_info.findings.lock().unwrap().len(), 2);
+    runner_info.run_once(16_000).await;
+    // Sweep 2: Warn suppressed by cooldown, only Info persisted (+1 => 3).
+    assert_eq!(store_info.findings.lock().unwrap().len(), 3);
+}
+
+struct SlowStore {
+    delay: Duration,
+}
+
+#[async_trait]
+impl TelemetryStore for SlowStore {
+    async fn record_findings(&self, _findings: &[Finding]) -> Result<(), EvalError> {
+        tokio::time::sleep(self.delay).await;
+        Ok(())
+    }
+
+    async fn record_rosetta_transitions(&self, _rows: &[ZoneTransition]) -> Result<(), EvalError> {
+        Ok(())
+    }
+}
+
+struct SlowSink {
+    delay: Duration,
+}
+
+#[async_trait]
+impl AlertSink for SlowSink {
+    fn name(&self) -> &str {
+        "slow-sink"
+    }
+
+    async fn send(&self, _alert: &AlertEvent) -> Result<(), EvalError> {
+        tokio::time::sleep(self.delay).await;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_runner_enforces_io_timeout_on_slow_store_and_sink() {
+    let store = Arc::new(SlowStore {
+        delay: Duration::from_millis(500),
+    });
+    let sink = Arc::new(SlowSink {
+        delay: Duration::from_millis(500),
+    });
+    let mut runner = MasterRunner::new(
+        AlertRouter::new(AlertRouterConfig::default()),
+        vec![sink],
+        store,
+        500,
+    )
+    .with_io_timeout_ms(40);
+
+    let finding = make_finding("signals", "LAG", Severity::Critical, "S-1", 1_000);
+    runner
+        .register(
+            Box::new(HealthyEvaluator::new("signals", vec![finding])),
+            Duration::from_secs(15),
+        )
+        .unwrap();
+
+    let start = std::time::Instant::now();
+    let health = runner.run_once(1_000).await;
+    let elapsed = start.elapsed();
+
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "store and sink I/O must time out quickly, took {elapsed:?}"
+    );
+    assert_eq!(health.len(), 1);
+    assert_eq!(health[0].status, EvaluatorStatus::Degraded);
+    let err = health[0].last_error.as_deref().unwrap_or("");
+    assert!(err.contains("telemetry store timed out"), "got: {err}");
+    assert!(
+        err.contains("alert sink `slow-sink` timed out"),
+        "got: {err}"
+    );
+}
+
+struct TraceEvaluator {
+    contract: BrickContract,
+    delay: Duration,
+    findings: Vec<Finding>,
+    trace: Arc<Mutex<Vec<String>>>,
+}
+
+impl TraceEvaluator {
+    fn new(
+        name: &str,
+        delay: Duration,
+        findings: Vec<Finding>,
+        trace: Arc<Mutex<Vec<String>>>,
+    ) -> Self {
+        Self {
+            contract: make_contract(name),
+            delay,
+            findings,
+            trace,
+        }
+    }
+}
+
+#[async_trait]
+impl SubEvaluator for TraceEvaluator {
+    fn name(&self) -> &str {
+        &self.contract.name
+    }
+
+    fn contract(&self) -> &BrickContract {
+        &self.contract
+    }
+
+    async fn evaluate(&mut self) -> Result<Vec<Finding>, EvalError> {
+        self.trace
+            .lock()
+            .unwrap()
+            .push(format!("start:{}", self.contract.name));
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
+        }
+        self.trace
+            .lock()
+            .unwrap()
+            .push(format!("end:{}", self.contract.name));
+        Ok(self.findings.clone())
+    }
+}
+
+#[tokio::test]
+async fn test_runner_rejects_duplicate_names_runs_phases_in_order_and_exposes_active_alerts() {
+    let sink = Arc::new(RecordingSink::default());
+    let store = Arc::new(RecordingStore::default());
+    let trace = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let mut runner = MasterRunner::new(
+        AlertRouter::new(AlertRouterConfig::default()),
+        vec![sink],
+        store,
+        500,
+    );
+
+    let p0_finding = make_finding("phase0_a", "STALE", Severity::Warn, "Z#1", 1_000);
+    let p1_finding = make_finding("phase1_x", "BREACH", Severity::Critical, "S#1", 1_000);
+
+    // Register Phase 1 BEFORE Phase 0 to prove phase ordering does not depend on registration order,
+    // while health output still preserves registration order.
+    runner
+        .register_in_phase(
+            1,
+            Box::new(TraceEvaluator::new(
+                "phase1_x",
+                Duration::ZERO,
+                vec![p1_finding.clone()],
+                trace.clone(),
+            )),
+            Duration::from_secs(15),
+        )
+        .unwrap();
+    runner
+        .register_in_phase(
+            0,
+            Box::new(TraceEvaluator::new(
+                "phase0_a",
+                Duration::from_millis(40),
+                vec![p0_finding.clone()],
+                trace.clone(),
+            )),
+            Duration::from_secs(15),
+        )
+        .unwrap();
+    runner
+        .register_in_phase(
+            0,
+            Box::new(TraceEvaluator::new(
+                "phase0_b",
+                Duration::from_millis(20),
+                vec![],
+                trace.clone(),
+            )),
+            Duration::from_secs(15),
+        )
+        .unwrap();
+
+    // Duplicate evaluator name MUST fail with EvalError::Config.
+    let dup_err = runner
+        .register(
+            Box::new(HealthyEvaluator::new("phase0_a", vec![])),
+            Duration::from_secs(15),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(dup_err, EvalError::Config(ref msg) if msg.contains("duplicate evaluator name")),
+        "expected EvalError::Config for duplicate name, got {dup_err:?}"
+    );
+
+    let health = runner.run_once(1_000).await;
+    assert_eq!(health.len(), 3);
+    // Registration order preserved in health vector.
+    assert_eq!(health[0].name, "phase1_x");
+    assert_eq!(health[1].name, "phase0_a");
+    assert_eq!(health[2].name, "phase0_b");
+
+    // Every Phase 0 task must finish BEFORE Phase 1 starts.
+    let events = trace.lock().unwrap();
+    let end_p0_a = events.iter().position(|e| e == "end:phase0_a").unwrap();
+    let end_p0_b = events.iter().position(|e| e == "end:phase0_b").unwrap();
+    let start_p1 = events.iter().position(|e| e == "start:phase1_x").unwrap();
+    assert!(
+        end_p0_a < start_p1 && end_p0_b < start_p1,
+        "Phase 0 must complete before Phase 1 starts; trace={events:?}"
+    );
+
+    // MasterRunner::active_alerts() exposes live unresolved alerts across evaluators.
+    let active = runner.active_alerts();
+    assert_eq!(active.len(), 2);
+    assert_eq!(active[0].finding, p0_finding);
+    assert_eq!(active[1].finding, p1_finding);
 }

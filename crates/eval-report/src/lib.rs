@@ -36,8 +36,8 @@ pub struct ToolAccuracyRow {
     pub tool_name: String,
     /// Total tool invocations in the trailing 24 hours.
     pub calls_24h: usize,
-    /// Accuracy or validity percentage in `[0.0, 100.0]`.
-    pub accuracy_pct: f64,
+    /// Optional accuracy or validity percentage in `[0.0, 100.0]`; `None` renders as `"N/A"`.
+    pub accuracy_pct: Option<f64>,
     /// 95th-percentile round-trip latency in milliseconds.
     pub p95_latency_ms: f64,
     /// Error rate percentage in `[0.0, 100.0]`.

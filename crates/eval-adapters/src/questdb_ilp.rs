@@ -20,6 +20,7 @@ pub enum IlpValue {
 fn push_escaped_measurement(out: &mut String, s: &str) {
     for ch in s.chars() {
         match ch {
+            '\\' => out.push_str("\\\\"),
             ',' => out.push_str("\\,"),
             ' ' => out.push_str("\\ "),
             '\n' => out.push_str("\\n"),
@@ -32,6 +33,7 @@ fn push_escaped_measurement(out: &mut String, s: &str) {
 fn push_escaped_key_or_tag(out: &mut String, s: &str) {
     for ch in s.chars() {
         match ch {
+            '\\' => out.push_str("\\\\"),
             ',' => out.push_str("\\,"),
             '=' => out.push_str("\\="),
             ' ' => out.push_str("\\ "),

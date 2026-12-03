@@ -3,8 +3,8 @@ use std::collections::HashSet;
 use eval_core::FillRecord;
 use eval_sim::{SimExitReason, SimulatedTrade};
 use eval_stats::{
-    brier_score, compute_scorecard, mfe_mae_quantiles, purged_walk_forward_indices, quantile,
-    ScorecardStats, TradeSample,
+    brier_score, compute_scorecard, mfe_mae_quantiles, purged_kfold_indices,
+    purged_walk_forward_indices, quantile, ScorecardStats, TradeSample,
 };
 
 fn sample(ts_ms: i64, pnl_pts: f64, mfe_pts: f64, mae_pts: f64) -> TradeSample {
@@ -134,8 +134,20 @@ fn test_empty_zero_variance_and_non_finite_samples_return_finite_values() {
     assert_eq!(empty.mfe_capture_ratio, 0.0);
     assert_eq!(empty.dsr, 0.0);
     assert_eq!(empty.bootstrap_ci_95, (0.0, 0.0));
-    assert_eq!(empty.bootstrap_p_val, 0.0);
+    assert_eq!(empty.bootstrap_p_val, 1.0);
     assert_eq!(empty.trial_count_n, 10);
+
+    // All non-finite samples reduce to empty and must also fail-closed with bootstrap_p_val = 1.0.
+    let all_nan = compute_scorecard(
+        &[
+            sample(1_000, f64::NAN, 1.0, 1.0),
+            sample(2_000, f64::INFINITY, 1.0, 1.0),
+        ],
+        5,
+        7,
+    );
+    assert_eq!(all_nan.n, 0);
+    assert_eq!(all_nan.bootstrap_p_val, 1.0);
 
     let single = compute_scorecard(&[sample(1_000, 12.0, 15.0, 2.0)], 5, 7);
     assert_all_finite(&single);
@@ -210,7 +222,7 @@ fn test_out_of_order_samples_sorted_chronologically_for_drawdown_and_ratios() {
 }
 
 #[test]
-fn test_purged_walk_forward_indices_enforces_embargo_and_handles_edge_cases() {
+fn test_purged_walk_forward_indices_is_strictly_causal_with_zero_future_leakage() {
     assert!(purged_walk_forward_indices(&[100, 200, 300], 50, 0).is_empty());
     assert!(purged_walk_forward_indices(&[100, 200, 300], 50, 1).is_empty());
     assert!(purged_walk_forward_indices(&[100, 200], 50, 3).is_empty());
@@ -225,36 +237,64 @@ fn test_purged_walk_forward_indices_enforces_embargo_and_handles_edge_cases() {
     assert_eq!(folds.len(), splits);
 
     let mut seen_test = HashSet::new();
-    for (train, test) in &folds {
+    for (fold_idx, (train, test)) in folds.iter().enumerate() {
         assert!(!test.is_empty());
         let test_min = test.iter().map(|&i| ts[i]).min().unwrap();
-        let test_max = test.iter().map(|&i| ts[i]).max().unwrap();
-
         let test_set: HashSet<usize> = test.iter().copied().collect();
+
         for &idx in test {
             assert!(seen_test.insert(idx), "duplicate test index {}", idx);
+        }
+
+        if fold_idx == 0 {
+            assert!(
+                train.is_empty(),
+                "earliest causal walk-forward fold must have zero training rows"
+            );
+        } else {
+            assert!(
+                !train.is_empty(),
+                "later causal walk-forward fold {fold_idx} must have strictly prior training rows"
+            );
         }
 
         for &idx in train {
             assert!(!test_set.contains(&idx));
             let t = ts[idx];
             assert!(
-                t < test_min - embargo_ms || t > test_max + embargo_ms,
-                "train index {} (ts={}) leaked into embargo [{}, {}]",
-                idx,
-                t,
-                test_min - embargo_ms,
-                test_max + embargo_ms
+                t < test_min - embargo_ms,
+                "future or embargo leakage in fold {fold_idx}: train idx {idx} (ts={t}) >= purge_start {}",
+                test_min - embargo_ms
             );
         }
     }
     assert_eq!(seen_test.len(), ts.len());
 
-    // Interior test fold should exclude embargoed neighbors while keeping far indices.
+    // Interior walk-forward fold must contain ONLY strictly prior indices (< test_min - embargo),
+    // never any future index (> test_max + embargo).
+    let (train_mid, test_mid) = &folds[1];
+    let mid_min = test_mid.iter().map(|&i| ts[i]).min().unwrap();
+    for (idx, &t) in ts.iter().enumerate() {
+        let should_keep = t < mid_min - embargo_ms;
+        assert_eq!(train_mid.contains(&idx), should_keep);
+    }
+}
+
+#[test]
+fn test_purged_kfold_indices_enforces_bidirectional_embargo() {
+    assert!(purged_kfold_indices(&[100, 200, 300], 50, 0).is_empty());
+    assert!(purged_kfold_indices(&[100, 200, 300], 50, 1).is_empty());
+    assert!(purged_kfold_indices(&[100, 200], 50, 3).is_empty());
+
+    let mut ts: Vec<i64> = (0..20).map(|i| i * 1_000).collect();
+    ts.reverse();
+    let embargo_ms = 2_500;
+    let folds = purged_kfold_indices(&ts, embargo_ms, 4);
+    assert_eq!(folds.len(), 4);
+
     let (train_mid, test_mid) = &folds[1];
     let mid_min = test_mid.iter().map(|&i| ts[i]).min().unwrap();
     let mid_max = test_mid.iter().map(|&i| ts[i]).max().unwrap();
-    assert!(!train_mid.is_empty());
     for (idx, &t) in ts.iter().enumerate() {
         let should_keep = t < mid_min - embargo_ms || t > mid_max + embargo_ms;
         assert_eq!(train_mid.contains(&idx), should_keep);

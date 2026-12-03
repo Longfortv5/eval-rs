@@ -55,7 +55,7 @@ pub(crate) fn stationary_block_bootstrap(
 ) -> ((f64, f64), f64) {
     let n = pnls.len();
     if n == 0 || n_resamples == 0 {
-        return ((0.0, 0.0), 0.0);
+        return ((0.0, 0.0), 1.0);
     }
 
     let nf = n as f64;
@@ -98,4 +98,20 @@ pub(crate) fn stationary_block_bootstrap(
     let p_val = (null_ge_count as f64 / n_resamples as f64).clamp(0.0, 1.0);
 
     ((ci_low, ci_high), p_val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_or_zero_resamples_fail_closed_with_p_val_one() {
+        let (ci_empty, p_empty) = stationary_block_bootstrap(&[], 42, 1_000);
+        assert_eq!(ci_empty, (0.0, 0.0));
+        assert_eq!(p_empty, 1.0);
+
+        let (ci_zero, p_zero) = stationary_block_bootstrap(&[10.0, 20.0, 15.0], 42, 0);
+        assert_eq!(ci_zero, (0.0, 0.0));
+        assert_eq!(p_zero, 1.0);
+    }
 }

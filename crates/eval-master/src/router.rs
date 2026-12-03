@@ -29,7 +29,7 @@ impl Default for AlertRouterConfig {
             critical_cooldown_s: 300,
             warn_escalate_hits: 3,
             clean_sweeps_to_resolve: 3,
-            flood_critical_limit_60s: 20,
+            flood_critical_limit_60s: 10,
         }
     }
 }
@@ -71,7 +71,38 @@ impl AlertRouter {
         self.active.get(eval_name).map_or(0, HashMap::len)
     }
 
+    /// Returns a read-only snapshot of all currently unresolved active alerts across evaluators,
+    /// sorted deterministically by evaluator name and fingerprint.
+    pub fn active_alerts(&self) -> Vec<AlertEvent> {
+        let mut keys: Vec<(&str, &str)> = self
+            .active
+            .iter()
+            .flat_map(|(eval_name, map)| {
+                map.keys().map(move |fp| (eval_name.as_str(), fp.as_str()))
+            })
+            .collect();
+        keys.sort_unstable();
+
+        keys.into_iter()
+            .filter_map(|(eval_name, fp)| {
+                let alert = self.active.get(eval_name)?.get(fp)?;
+                Some(AlertEvent {
+                    finding: alert.last_finding.clone(),
+                    state: if alert.hit_count <= 1 {
+                        AlertState::Fired
+                    } else {
+                        AlertState::Persisted
+                    },
+                    hit_count: alert.hit_count,
+                })
+            })
+            .collect()
+    }
+
     /// Processes a single evaluation sweep for `eval_name` at `now_ms`, returning lifecycle [`AlertEvent`]s.
+    ///
+    /// Duplicate fingerprints within the same sweep are collapsed by maximum [`Severity`]
+    /// (`Critical` > `Warn` > `Info`) before routing.
     pub fn process_sweep(
         &mut self,
         eval_name: &str,
@@ -80,19 +111,31 @@ impl AlertRouter {
     ) -> Vec<AlertEvent> {
         self.prune_critical_window(eval_name, now_ms);
 
+        // Collapse duplicate intra-sweep fingerprints by max Severity (Critical > Warn > Info)
+        // while preserving deterministic first-seen order.
+        let mut dedup_idx: HashMap<String, usize> = HashMap::with_capacity(findings.len());
+        let mut deduped: Vec<(String, Finding)> = Vec::with_capacity(findings.len());
+        for finding in findings {
+            let fp = finding.fingerprint();
+            if let Some(&pos) = dedup_idx.get(&fp) {
+                if finding.severity > deduped[pos].1.severity {
+                    deduped[pos].1 = finding;
+                }
+            } else {
+                dedup_idx.insert(fp.clone(), deduped.len());
+                deduped.push((fp, finding));
+            }
+        }
+
         let mut events = Vec::new();
         let mut seen_in_sweep = HashSet::new();
         let mut suppressed_criticals = Vec::new();
 
-        for finding in findings {
+        for (fp, finding) in deduped {
             if finding.severity == Severity::Info {
                 continue;
             }
-
-            let fp = finding.fingerprint();
-            if !seen_in_sweep.insert(fp.clone()) {
-                continue;
-            }
+            seen_in_sweep.insert(fp.clone());
 
             let is_existing = self
                 .active

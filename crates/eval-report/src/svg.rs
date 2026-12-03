@@ -331,13 +331,17 @@ fn render_tool_rows(rows: &[ToolAccuracyRow]) -> String {
     }
     let mut out = String::new();
     for row in rows {
+        let accuracy_cell = match row.accuracy_pct {
+            Some(v) => format!("{}%", fmt_num(v, 1)),
+            None => "N/A".to_owned(),
+        };
         let _ = write!(
             out,
-            "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td>{}%</td><td>{} ms</td><td>{}%</td></tr>",
+            "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td>{}</td><td>{} ms</td><td>{}%</td></tr>",
             escape_html(&row.actor),
             escape_html(&row.tool_name),
             row.calls_24h,
-            fmt_num(row.accuracy_pct, 1),
+            accuracy_cell,
             fmt_num(row.p95_latency_ms, 1),
             fmt_num(row.error_rate_pct, 2),
         );

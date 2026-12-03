@@ -311,15 +311,8 @@ fn simulate_single_trade(
             }
         }
 
-        if let (Some(target_d), Some(tp)) = (target_pts, tp_px) {
-            if side.hits_favorable(bar, tp) {
-                mae_pts = mae_pts.max(side.adverse_excursion(bar, entry_px));
-                mfe_pts = mfe_pts.max(target_d);
-                exit_info = Some((tp, bar.ts_ms, SimExitReason::TakeProfit));
-                break;
-            }
-        }
-
+        // Check armed MFE trail BEFORE TakeProfit so wide bars touching both levels
+        // resolve conservatively (adverse before favorable).
         if let Some((activate, dist)) = trail_cfg {
             if mfe_pts >= activate {
                 let trail = side.trail_px(entry_px, mfe_pts, dist);
@@ -329,6 +322,15 @@ fn simulate_single_trade(
                     exit_info = Some((trail, bar.ts_ms, SimExitReason::MfeTrail));
                     break;
                 }
+            }
+        }
+
+        if let (Some(target_d), Some(tp)) = (target_pts, tp_px) {
+            if side.hits_favorable(bar, tp) {
+                mae_pts = mae_pts.max(side.adverse_excursion(bar, entry_px));
+                mfe_pts = mfe_pts.max(target_d);
+                exit_info = Some((tp, bar.ts_ms, SimExitReason::TakeProfit));
+                break;
             }
         }
 

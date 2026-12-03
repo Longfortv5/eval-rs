@@ -128,3 +128,22 @@ fn test_csv_aliases_and_validation_errors() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_ilp_escapes_embedded_and_trailing_backslashes() {
+    let line = format_ilp_line(
+        r"meas\embed\",
+        &[(r"tag\k\", r"val\v\"), (r"k\2", r"a\b,c=d e\")],
+        &[
+            (r"fld\k\", IlpValue::Int(7)),
+            (r"s\f\", IlpValue::Str(r#"body\mid\end\"#.to_owned())),
+        ],
+        42,
+    )
+    .expect("format ilp with backslashes");
+
+    assert_eq!(
+        line,
+        r#"meas\\embed\\,tag\\k\\=val\\v\\,k\\2=a\\b\,c\=d\ e\\ fld\\k\\=7i,s\\f\\="body\\mid\\end\\" 42"#
+    );
+}

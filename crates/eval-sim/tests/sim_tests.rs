@@ -428,3 +428,64 @@ fn test_sim_counterfactual_does_not_block_live_and_filters_inverted_bars() {
     assert!((trades[1].gross_pts - 8.0).abs() < 1e-9);
     assert!((trades[1].mae_pts - 4.0).abs() < 1e-9);
 }
+
+#[test]
+fn test_sim_wide_bar_touching_armed_mfe_trail_and_take_profit_exits_at_mfe_trail() {
+    let cfg = SimConfig {
+        spread_pts: 0.25,
+        slippage_pts: 0.25,
+        max_hold_bars: 5,
+        non_overlapping: false,
+        mfe_trail_activate_pts: Some(20.0),
+        mfe_trail_dist_pts: Some(10.0),
+    };
+    let cost = cfg.spread_pts + cfg.slippage_pts;
+
+    // LONG entry 100, SL=70 (-30), TP=135 (+35).
+    // Bar 1 rallies to 125 (mfe=25 >= 20 -> armed trail_px = 100 + (25-10) = 115.0).
+    // Bar 2 is a wide bar [low=110.0, high=140.0] touching BOTH armed MfeTrail (115.0) and TP (135.0)
+    // without touching SL (70.0) -> conservative adverse-first rule MUST exit at MfeTrail (115.0).
+    let long_sig = make_signal(
+        "wide-long",
+        "NQ",
+        "LONG",
+        100.0,
+        Some(30.0),
+        Some(35.0),
+        1000,
+    );
+    let long_bars = vec![
+        make_bar(2000, 100.0, 125.0, 99.0, 122.0),
+        make_bar(3000, 122.0, 140.0, 110.0, 136.0),
+    ];
+    let long_trades = simulate_signals(&[long_sig], &long_bars, &cfg);
+    assert_eq!(long_trades.len(), 1);
+    assert_eq!(long_trades[0].exit_reason, SimExitReason::MfeTrail);
+    assert_eq!(long_trades[0].exit_px, 115.0);
+    assert!((long_trades[0].gross_pts - 15.0).abs() < 1e-9);
+    assert!((long_trades[0].net_pts - (15.0 - cost)).abs() < 1e-9);
+
+    // SHORT entry 200, SL=230 (+30), TP=165 (-35).
+    // Bar 1 drops to 175 (mfe=25 >= 20 -> armed trail_px = 200 - (25-10) = 185.0).
+    // Bar 2 is a wide bar [low=160.0, high=190.0] touching BOTH armed MfeTrail (185.0) and TP (165.0)
+    // without touching SL (230.0) -> MUST exit at MfeTrail (185.0).
+    let short_sig = make_signal(
+        "wide-short",
+        "NQ",
+        "SHORT",
+        200.0,
+        Some(30.0),
+        Some(35.0),
+        1000,
+    );
+    let short_bars = vec![
+        make_bar(2000, 200.0, 201.0, 175.0, 178.0),
+        make_bar(3000, 178.0, 190.0, 160.0, 162.0),
+    ];
+    let short_trades = simulate_signals(&[short_sig], &short_bars, &cfg);
+    assert_eq!(short_trades.len(), 1);
+    assert_eq!(short_trades[0].exit_reason, SimExitReason::MfeTrail);
+    assert_eq!(short_trades[0].exit_px, 185.0);
+    assert!((short_trades[0].gross_pts - 15.0).abs() < 1e-9);
+    assert!((short_trades[0].net_pts - (15.0 - cost)).abs() < 1e-9);
+}
