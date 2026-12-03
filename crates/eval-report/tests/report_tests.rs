@@ -206,3 +206,22 @@ fn test_tearsheet_handles_empty_flat_and_non_finite_data() {
     assert_eq!(empty_html.matches("<svg ").count(), 4);
     assert!(empty_html.contains("No BrickContract rows recorded."));
 }
+
+#[test]
+fn test_rosetta_lag_histogram_scales_sub_one_point_distributions() {
+    let mut ts = sample_tearsheet();
+    ts.rosetta_lag_pts = vec![0.1, 0.2, 0.3, 0.4, 0.5];
+
+    let html = render_html_tearsheet(&ts);
+    let lag_marker = r#"aria-label="Rosetta Flip-Lag Histogram (pts)""#;
+    let start = html.find(lag_marker).expect("histogram SVG present");
+    let end = html[start..].find("</svg>").expect("closing svg tag") + start;
+    let hist_svg = &html[start..end];
+
+    let bar_count = hist_svg.matches(r##"fill="#a78bfa""##).count();
+    assert_eq!(bar_count, 5, "expected 5 histogram bars, got: {hist_svg}");
+    assert!(
+        !hist_svg.contains(r#"height="0.00""#),
+        "all 5 bins should be populated with non-zero height bars: {hist_svg}"
+    );
+}

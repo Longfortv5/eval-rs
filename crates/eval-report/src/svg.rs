@@ -243,18 +243,19 @@ fn render_rosetta_lag_svg(lags: &[f64]) -> String {
 
     let min_v = valid.iter().copied().fold(f64::INFINITY, f64::min);
     let max_v = valid.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let bins: usize = if (max_v - min_v).abs() <= 1e-9 {
+    let raw_span = max_v - min_v;
+    let bins: usize = if raw_span.abs() <= 1e-9 {
         1
     } else {
         valid.len().clamp(4, 10)
     };
-    let span = (max_v - min_v).max(1.0);
     let mut counts = vec![0usize; bins];
 
     for v in &valid {
         let idx = if bins == 1 {
             0
         } else {
+            let span = max_v - min_v;
             let norm = ((v - min_v) / span).clamp(0.0, 0.999_999);
             (norm * bins as f64) as usize
         };
