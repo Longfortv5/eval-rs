@@ -1017,6 +1017,10 @@ pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
 
     // ── Box 9: Jack Infinity Live (Hydrogen High) ────────────────────────────
     let ji = &state.jack_infinity_summary;
+    let ji_health = find_health(&state.health, "EVAL.JACK_INFINITY", "JACK_INFINITY");
+    let ji_findings = collect_box_findings(state, now_ms, |f| {
+        evaluator_matches(&f.evaluator, "EVAL.JACK_INFINITY", "JACK_INFINITY")
+    });
     let ji_present = ji.is_object() && !ji.as_object().is_some_and(serde_json::Map::is_empty);
     let romeo_detached = val_bool(ji, "romeo_detached", true);
     let rap_exec = val_bool(ji, "rap_exec", false);
@@ -1028,40 +1032,113 @@ pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
         .get("supervisor_pauses")
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
+    let uncompleted_calls = ji
+        .get("uncompleted_tool_calls")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let turn_age_s = ji.get("uncompleted_turn_age_s").and_then(Value::as_i64);
+    let same_tool_streak = ji
+        .get("same_tool_streak")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let last_tool = ji
+        .get("last_tool")
+        .and_then(Value::as_str)
+        .unwrap_or("tool");
+    let tool_cap_hits = ji
+        .get("tool_cap_hits_15m")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let worker_resets = ji
+        .get("worker_resets_15m")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
 
-    let mut ji_reasons = Vec::new();
+    let mut ji_extra = Vec::new();
     if ji_present && rap_exec && !romeo_detached {
-        ji_reasons.push("ROMEO_CONFLICT: reverse:romeo:enabled=1 while JACK RAP live".to_owned());
+        ji_extra.push("ROMEO_CONFLICT: reverse:romeo:enabled=1 while JACK RAP live".to_owned());
     }
     if ji_present && open_fds >= 500 {
-        ji_reasons.push(format!("FD leak detected: open_fds={open_fds} >= 500"));
+        ji_extra.push(format!("FD leak detected: open_fds={open_fds} >= 500"));
     }
     if ji_present && rap_exec && !rap_8988_ok {
-        ji_reasons.push("RAP :8988 callback server unreachable".to_owned());
+        ji_extra.push("RAP :8988 callback server unreachable".to_owned());
+    }
+    if ji_present && (uncompleted_calls >= 6 || same_tool_streak >= 3) {
+        ji_extra.push(format!(
+            "Runaway tool loop: {uncompleted_calls} uncompleted calls ({same_tool_streak}x tool={last_tool})"
+        ));
+    }
+    if ji_present && turn_age_s.is_some_and(|age| age >= 180) {
+        let age = turn_age_s.unwrap_or(0);
+        ji_extra.push(format!("Hung turn: active {age}s without completion"));
+    }
+    if ji_present && tool_cap_hits > 0 {
+        ji_extra.push(format!("{tool_cap_hits} tool-round cap hit(s) in 15m"));
+    }
+    if ji_present && worker_resets > 0 {
+        ji_extra.push(format!("{worker_resets} warm hydrogen worker reset(s) in 15m"));
     }
     if fallback_req {
-        ji_reasons.push(
+        ji_extra.push(
             "Core sensor quarantined: Agentic Fallback (>=2 healthy sources) active".to_owned(),
         );
     }
     if pauses_count > 0 {
-        ji_reasons.push(format!(
+        ji_extra.push(format!(
             "{pauses_count} expiring supervisor pause(s) active"
         ));
     }
 
-    let (ji_raw_status, ji_raw_badge) = if !ji_present {
+    let has_crit_finding = ji_findings
+        .iter()
+        .any(|f| f.active && f.severity == Severity::Critical)
+        || ji_health.is_some_and(|h| h.status == EvaluatorStatus::Unhealthy);
+    let has_warn_finding = ji_findings
+        .iter()
+        .any(|f| f.active && f.severity == Severity::Warn)
+        || ji_health.is_some_and(|h| h.status == EvaluatorStatus::Degraded);
+    let metric_red = (rap_exec && !romeo_detached)
+        || open_fds >= 500
+        || (rap_exec && !rap_8988_ok)
+        || uncompleted_calls >= 10
+        || same_tool_streak >= 5
+        || turn_age_s.is_some_and(|age| age >= 300)
+        || tool_cap_hits >= 3
+        || worker_resets >= 3;
+    let metric_amber = fallback_req
+        || pauses_count > 0
+        || uncompleted_calls >= 6
+        || same_tool_streak >= 3
+        || turn_age_s.is_some_and(|age| age >= 180)
+        || tool_cap_hits >= 1
+        || worker_resets >= 1;
+
+    let (ji_raw_status, ji_raw_badge) = if !ji_present && !has_crit_finding && !has_warn_finding {
         (HudStatus::Slate, "IDLE".to_owned())
-    } else if (rap_exec && !romeo_detached) || open_fds >= 500 || (rap_exec && !rap_8988_ok) {
+    } else if has_crit_finding || metric_red {
         (HudStatus::Red, "BROKEN".to_owned())
-    } else if fallback_req || pauses_count > 0 {
-        (HudStatus::Amber, "FALLBACK".to_owned())
+    } else if has_warn_finding || metric_amber {
+        let only_fallback = (fallback_req || pauses_count > 0)
+            && !has_warn_finding
+            && uncompleted_calls < 6
+            && same_tool_streak < 3
+            && tool_cap_hits == 0
+            && worker_resets == 0;
+        (
+            HudStatus::Amber,
+            if only_fallback { "FALLBACK" } else { "WARN" }.to_owned(),
+        )
     } else if profit_protect {
         (HudStatus::Green, "TARGET HIT".to_owned())
     } else {
         (HudStatus::Green, "HEALTHY".to_owned())
     };
-    let (ji_status, ji_badge) = apply_stale_downgrade(ji_raw_status, ji_raw_badge, is_sweep_stale);
+    let (ji_status, ji_badge) = apply_stale_downgrade(
+        ji_raw_status,
+        ji_raw_badge,
+        is_sweep_stale || ji_health.is_some_and(|h| is_health_stale(Some(h), now_ms)),
+    );
 
     let box_jack_infinity = HudBox {
         id: "jack_infinity".to_owned(),
@@ -1070,9 +1147,9 @@ pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
         subtitle: "ST4.JACK.INFINITY".to_owned(),
         status: ji_status,
         badge: ji_badge,
-        reasons: ji_reasons,
+        reasons: collect_reasons(ji_health, &ji_findings, ji_extra),
         metrics: ji.clone(),
-        findings: Vec::new(),
+        findings: ji_findings,
     };
 
     let boxes = vec![
@@ -2280,6 +2357,22 @@ html, body {
       const pauses = Array.isArray(m.supervisor_pauses) ? m.supervisor_pauses : [];
       if (pauses.length > 0) {
         pills.appendChild(el("span", "mini-pill st-AMBER", "PAUSES: " + String(pauses.length)));
+      }
+      const openCalls = finiteNum(m.uncompleted_tool_calls) || 0;
+      const turnAge = finiteNum(m.uncompleted_turn_age_s);
+      const turnSt = (openCalls >= 10 || (turnAge !== null && turnAge >= 300)) ? "st-RED"
+        : (openCalls >= 6 || (turnAge !== null && turnAge >= 180)) ? "st-AMBER" : "st-GREEN";
+      const turnTxt = openCalls > 0
+        ? ("IN TURN: " + String(openCalls) + (turnAge !== null ? " (" + String(Math.round(turnAge)) + "s)" : ""))
+        : "TURN IDLE";
+      pills.appendChild(el("span", "mini-pill " + turnSt, turnTxt));
+      const capHits = finiteNum(m.tool_cap_hits_15m) || 0;
+      if (capHits > 0) {
+        pills.appendChild(el("span", "mini-pill " + (capHits >= 3 ? "st-RED" : "st-AMBER"), "CAP HITS 15m: " + String(capHits)));
+      }
+      const resets = finiteNum(m.worker_resets_15m) || 0;
+      if (resets > 0) {
+        pills.appendChild(el("span", "mini-pill " + (resets >= 3 ? "st-RED" : "st-AMBER"), "RESETS 15m: " + String(resets)));
       }
       body.appendChild(pills);
       return body;

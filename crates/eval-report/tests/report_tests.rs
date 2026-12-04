@@ -1014,3 +1014,106 @@ fn test_hud_staleness_budgets_default_reason_dedup_and_card_elements() {
         "non-active drawer label must be 24H HISTORY, not RESOLVED/24H"
     );
 }
+
+
+#[test]
+fn jack_infinity_loop_and_hung_turn_flags_box_9_and_overview_red() {
+    let base_ms = 1_796_396_533_000_i64;
+    let ji_crit = Finding::new(
+        "EVAL.JACK_INFINITY",
+        "JACK_TOOL_LOOP",
+        Severity::Critical,
+        "NQ",
+        "jack_infinity:NQ:tool_loop",
+        "NQ hydrogen looped 14 uncompleted tool calls (14x consecutive tool=book)",
+        6.0,
+        14.0,
+        "JI-001",
+        serde_json::json!({"uncompleted_tool_calls": 14, "same_tool_streak": 14, "last_tool": "book"}),
+        base_ms,
+    );
+
+    let red_state = ReportState {
+        health: vec![EvaluatorHealth {
+            name: "EVAL.JACK_INFINITY".to_owned(),
+            status: EvaluatorStatus::Healthy,
+            last_sweep_ms: base_ms,
+            sweep_latency_ms: 4.0,
+            active_findings: 1,
+            last_error: None,
+        }],
+        active_findings: vec![ji_crit.clone()],
+        findings: vec![ji_crit],
+        jack_infinity_summary: serde_json::json!({
+            "model": "gemini-4-hydrogen-high",
+            "jack_stake_gbp": 0.50,
+            "daily_pnl_pts": 0.0,
+            "daily_target_pts": 100.0,
+            "profit_protect": false,
+            "romeo_detached": true,
+            "rap_exec": true,
+            "rap_8988_ok": true,
+            "open_fds": 24,
+            "fallback_required": false,
+            "supervisor_pauses": [],
+            "in_turn": true,
+            "uncompleted_tool_calls": 14,
+            "uncompleted_turn_age_s": 420,
+            "same_tool_streak": 14,
+            "last_tool": "book",
+            "tool_cap_hits_15m": 3,
+            "worker_resets_15m": 1,
+        }),
+        runtime_summary: serde_json::json!({
+            "ts_ms": base_ms,
+            "sweep_ms": 8.0,
+            "sweep_budget_ms": 50.0,
+        }),
+        ..ReportState::default()
+    };
+
+    let red_snap = build_hud_snapshot(&red_state, base_ms + 1_000);
+    let box9 = red_snap.boxes.iter().find(|b| b.id == "jack_infinity").unwrap();
+    let box1 = red_snap.boxes.iter().find(|b| b.id == "overview").unwrap();
+    assert_eq!(box9.status, HudStatus::Red, "looping Jack Infinity must mark Box 9 RED");
+    assert_eq!(box9.badge, "BROKEN");
+    assert!(!box9.findings.is_empty(), "Box 9 must attach EVAL.JACK_INFINITY findings");
+    assert!(
+        box9.reasons.iter().any(|r| r.contains("book") || r.contains("loop")),
+        "expected loop reason in {:?}",
+        box9.reasons
+    );
+    assert_eq!(box1.status, HudStatus::Red, "Box 1 overview must also reflect RED");
+
+    let amber_state = ReportState {
+        health: red_state.health.clone(),
+        jack_infinity_summary: serde_json::json!({
+            "model": "gemini-4-hydrogen-high",
+            "jack_stake_gbp": 0.50,
+            "daily_pnl_pts": 0.0,
+            "daily_target_pts": 100.0,
+            "profit_protect": false,
+            "romeo_detached": true,
+            "rap_exec": true,
+            "rap_8988_ok": true,
+            "open_fds": 24,
+            "fallback_required": false,
+            "supervisor_pauses": [],
+            "in_turn": false,
+            "uncompleted_tool_calls": 0,
+            "same_tool_streak": 0,
+            "tool_cap_hits_15m": 1,
+            "worker_resets_15m": 0,
+        }),
+        runtime_summary: red_state.runtime_summary.clone(),
+        ..ReportState::default()
+    };
+    let amber_snap = build_hud_snapshot(&amber_state, base_ms + 1_000);
+    let box9_amber = amber_snap.boxes.iter().find(|b| b.id == "jack_infinity").unwrap();
+    assert_eq!(box9_amber.status, HudStatus::Amber, "recent tool-round cap hit must mark Box 9 AMBER");
+
+    let html = render_hud_html();
+    assert!(html.contains("tool_cap_hits_15m"), "Box 9 JS card must surface tool_cap_hits_15m");
+    assert!(html.contains("worker_resets_15m"), "Box 9 JS card must surface worker_resets_15m");
+    assert!(html.contains("uncompleted_tool_calls"), "Box 9 JS card must surface uncompleted_tool_calls");
+}
