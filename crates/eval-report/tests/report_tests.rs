@@ -290,6 +290,7 @@ async fn test_hud_routes_return_200_with_security_headers_and_zero_external_asse
                 active_findings: 0,
                 last_error: None,
             },
+            calypso_health(now_ms),
         ],
         spatial_summary: serde_json::json!({
             "symbols": [{"symbol": "NQ", "spot": 21000.0, "atr15": 18.0, "doors": [{"name": "chart_pos", "status": "GREEN"}]}]
@@ -335,6 +336,7 @@ async fn test_hud_routes_return_200_with_security_headers_and_zero_external_asse
             "fallback_required": false,
             "supervisor_pauses": []
         }),
+        calypso_summary: calypso_summary(true, "GREEN"),
         ..ReportState::default()
     }));
 
@@ -421,10 +423,10 @@ async fn test_hud_routes_return_200_with_security_headers_and_zero_external_asse
         .expect("body")
         .to_bytes();
     let snap: HudSnapshot = serde_json::from_slice(&body).expect("valid HudSnapshot JSON");
-    assert_eq!(snap.boxes.len(), 9);
+    assert_eq!(snap.boxes.len(), 10);
     assert_eq!(snap.overall_status, HudStatus::Green);
-    assert_eq!(snap.verdict_label, "ALL 9 SYSTEMS HEALTHY");
-    assert_eq!(snap.healthy_count, 9);
+    assert_eq!(snap.verdict_label, "ALL 10 SYSTEMS HEALTHY");
+    assert_eq!(snap.healthy_count, 10);
     assert_eq!(snap.broken_count, 0);
     assert_eq!(snap.warn_count, 0);
 
@@ -1116,4 +1118,249 @@ fn jack_infinity_loop_and_hung_turn_flags_box_9_and_overview_red() {
     assert!(html.contains("tool_cap_hits_15m"), "Box 9 JS card must surface tool_cap_hits_15m");
     assert!(html.contains("worker_resets_15m"), "Box 9 JS card must surface worker_resets_15m");
     assert!(html.contains("uncompleted_tool_calls"), "Box 9 JS card must surface uncompleted_tool_calls");
+}
+
+const CALYPSO_INPUT_IDS: [&str; 13] = [
+    "rosetta",
+    "tlob80",
+    "gx",
+    "legsizer",
+    "studs.1m",
+    "studs.15m",
+    "studs.atr14",
+    "vix",
+    "spatial_nq",
+    "spatial_dax",
+    "kornia",
+    "coil",
+    "carto",
+];
+
+fn calypso_health(ts_ms: i64) -> EvaluatorHealth {
+    EvaluatorHealth {
+        name: "EVAL.CALYPSO".to_owned(),
+        status: EvaluatorStatus::Healthy,
+        last_sweep_ms: ts_ms,
+        sweep_latency_ms: 3.0,
+        active_findings: 0,
+        last_error: None,
+    }
+}
+
+/// Summary of a 20/20 model behind a trained-exit bridge; `us_rth` and the gx light vary.
+fn calypso_summary(us_rth: bool, gx_light: &str) -> serde_json::Value {
+    let inputs: Vec<serde_json::Value> = CALYPSO_INPUT_IDS
+        .iter()
+        .map(|id| {
+            let light = if *id == "gx" { gx_light } else { "GREEN" };
+            serde_json::json!({"id": id, "status": light, "age_s": 4, "detail": "ok"})
+        })
+        .collect();
+    serde_json::json!({
+        "session": {"nq_open": us_rth, "dax_open": us_rth, "us_rth": us_rth, "almanac_halted": false},
+        "inputs": inputs,
+        "model": {
+            "model_version": "CALYPSO_R_V4_ROSETTA_MFE",
+            "active_nodes_nonzero": 20,
+            "active_nodes_t_varying": 18,
+            "ring_depth_mins": 360,
+            "latency_ms": 41.0,
+            "sl_pts": 40.0,
+            "mfe_activate_pts": 32.0,
+            "mfe_trail_dist_pts": 34.0
+        },
+        "bridge": {
+            "ev19m_unplugged": true,
+            "exp_r_floor": -1.0,
+            "exit_mode": "PURE_EVENT_MFE_TRAIL_40_32_34",
+            "exit_ok": true,
+            "size_gbp_pt": 0.05,
+            "dial_size_gbp_pt": 0.05,
+            "emitted_count": 0,
+            "vetoed_count": 0,
+            "last_id": "0-0"
+        }
+    })
+}
+
+fn calypso_finding(
+    code: &str,
+    severity: Severity,
+    entity: &str,
+    summary: &str,
+    ts_ms: i64,
+) -> Finding {
+    Finding::new(
+        "EVAL.CALYPSO",
+        code,
+        severity,
+        "NQ",
+        entity,
+        summary,
+        1.0,
+        0.0,
+        "CAL-TEST",
+        serde_json::json!({}),
+        ts_ms,
+    )
+}
+
+fn calypso_state(ts_ms: i64, findings: Vec<Finding>, summary: serde_json::Value) -> ReportState {
+    ReportState {
+        health: vec![calypso_health(ts_ms)],
+        active_findings: findings.clone(),
+        findings,
+        calypso_summary: summary,
+        runtime_summary: serde_json::json!({"ts_ms": ts_ms, "sweep_ms": 8.0, "sweep_budget_ms": 50.0}),
+        ..ReportState::default()
+    }
+}
+
+#[test]
+fn calypso_box_10_is_green_for_full_parity_and_slate_without_telemetry() {
+    let base_ms = 1_796_396_533_000_i64;
+    let state = calypso_state(base_ms, Vec::new(), calypso_summary(true, "GREEN"));
+    let snap = build_hud_snapshot(&state, base_ms + 1_000);
+    assert_eq!(snap.boxes.len(), 10);
+    let cal = &snap.boxes[9];
+    assert_eq!(cal.id, "calypso");
+    assert_eq!(cal.index, 10);
+    assert_eq!(cal.title, "Calypso Live Inputs & Parity");
+    assert_eq!(cal.subtitle, "EVAL.CALYPSO");
+    assert_eq!(cal.status, HudStatus::Green);
+    assert_eq!(cal.badge, "PASS");
+    assert!(cal.reasons.is_empty(), "{:?}", cal.reasons);
+    assert_eq!(cal.metrics["model"]["active_nodes_nonzero"], 20);
+
+    let idle = build_hud_snapshot(&ReportState::default(), base_ms);
+    assert_eq!(idle.boxes[9].status, HudStatus::Slate);
+    assert_eq!(idle.boxes[9].badge, "IDLE");
+
+    let stale = build_hud_snapshot(&state, base_ms + 120_000);
+    assert_ne!(
+        stale.boxes[9].status,
+        HudStatus::Green,
+        "stale telemetry is never green"
+    );
+}
+
+#[test]
+fn calypso_critical_findings_turn_box_10_and_overview_red_and_warn_turns_it_amber() {
+    let base_ms = 1_796_396_533_000_i64;
+    for (code, entity, summary) in [
+        (
+            "CALYPSO_NODES_ZERO",
+            "calypso.active_nodes_nonzero",
+            "all 20 training nodes are zero",
+        ),
+        (
+            "CALYPSO_EXP_R_MUTE",
+            "bridge.exp_r_floor",
+            "exp_r_floor is 0: mute switch",
+        ),
+        (
+            "CALYPSO_EV19M_PLUGGED",
+            "bridge.ev19m_unplugged",
+            "EV-19.4M is not unplugged",
+        ),
+    ] {
+        let finding = calypso_finding(code, Severity::Critical, entity, summary, base_ms);
+        let state = calypso_state(base_ms, vec![finding], calypso_summary(true, "GREEN"));
+        let snap = build_hud_snapshot(&state, base_ms + 1_000);
+        let cal = &snap.boxes[9];
+        assert_eq!(cal.status, HudStatus::Red, "{code}");
+        assert_eq!(cal.badge, "BROKEN");
+        assert!(cal.findings.iter().any(|f| f.active && f.code == code));
+        assert!(
+            cal.reasons.iter().any(|r| r.contains(summary)),
+            "{:?}",
+            cal.reasons
+        );
+        assert_eq!(
+            snap.boxes[0].status,
+            HudStatus::Red,
+            "overview follows {code}"
+        );
+        assert_eq!(snap.overall_status, HudStatus::Red);
+        assert!(snap.broken_count >= 2);
+    }
+
+    let warn = calypso_finding(
+        "CALYPSO_NODES_MISSING",
+        Severity::Warn,
+        "calypso.active_nodes_nonzero",
+        "active_nodes_nonzero is absent",
+        base_ms,
+    );
+    let state = calypso_state(base_ms, vec![warn], calypso_summary(true, "GREEN"));
+    let snap = build_hud_snapshot(&state, base_ms + 1_000);
+    assert_eq!(snap.boxes[9].status, HudStatus::Amber);
+    assert_eq!(snap.boxes[9].badge, "WARN");
+}
+
+#[test]
+fn calypso_failed_sweep_is_broken_with_the_cause() {
+    let base_ms = 1_796_396_533_000_i64;
+    let mut state = calypso_state(
+        base_ms,
+        Vec::new(),
+        serde_json::json!({"error": "redis MGET timed out"}),
+    );
+    state.health[0].status = EvaluatorStatus::Unhealthy;
+    let snap = build_hud_snapshot(&state, base_ms + 1_000);
+    assert_eq!(snap.boxes[9].status, HudStatus::Red);
+    assert!(snap.boxes[9]
+        .reasons
+        .iter()
+        .any(|r| r.contains("redis MGET timed out")));
+}
+
+#[test]
+fn calypso_off_hours_gx_not_live_is_not_a_false_red() {
+    let base_ms = 1_796_396_533_000_i64;
+    let info = calypso_finding(
+        "CALYPSO_GX_NOT_LIVE",
+        Severity::Info,
+        "gx",
+        "gx status is last_session (session closed, informational)",
+        base_ms,
+    );
+    // The router never activates Info findings; also cover one that reaches the list anyway.
+    for findings in [Vec::new(), vec![info]] {
+        let state = calypso_state(base_ms, findings, calypso_summary(false, "SLATE"));
+        let snap = build_hud_snapshot(&state, base_ms + 1_000);
+        assert_eq!(snap.boxes[9].status, HudStatus::Green);
+        assert_eq!(snap.broken_count, 0);
+        assert_eq!(snap.warn_count, 0);
+    }
+}
+
+#[test]
+fn calypso_card_renderer_lists_all_inputs_and_gate_fields() {
+    let html = render_hud_html();
+    assert!(html.contains("box.id === \"calypso\""));
+    for id in CALYPSO_INPUT_IDS {
+        assert!(
+            html.contains(&format!("\"{id}\"")),
+            "missing input pill {id}"
+        );
+    }
+    for field in [
+        "model_version",
+        "active_nodes_nonzero",
+        "active_nodes_t_varying",
+        "ring_depth_mins",
+        "latency_ms",
+        "ev19m_unplugged",
+        "exp_r_floor",
+        "exit_mode",
+        "size_gbp_pt",
+        "dial_size_gbp_pt",
+        "emitted_count",
+        "vetoed_count",
+        "last_id",
+    ] {
+        assert!(html.contains(field), "card must surface {field}");
+    }
+    assert!(!html.contains("innerHTML"));
 }

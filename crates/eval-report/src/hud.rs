@@ -1,4 +1,4 @@
-//! Unified 8-feature live HUD snapshot builder and self-contained HTML/CSS/JS renderer.
+//! Unified 10-box live HUD snapshot builder and self-contained HTML/CSS/JS renderer.
 //!
 //! Zero external CDNs, fonts, or JS libraries. All dynamic DOM elements are built
 //! safely via `textContent` / SVG DOM APIs to eliminate XSS vectors.
@@ -69,7 +69,7 @@ pub struct HudFinding {
     pub active: bool,
 }
 
-/// Structured telemetry and traffic-light state for one of the 8 HUD boxes.
+/// Structured telemetry and traffic-light state for one of the 10 HUD boxes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HudBox {
     /// Stable machine identifier (`overview`, `spatial`, `rosetta`, `signals`, `llm_tools`, `exec`, `routing`, `runtime`).
@@ -99,7 +99,7 @@ pub struct HudSnapshot {
     pub ts_ms: i64,
     /// Timestamp of the most recent completed evaluator sweep in Unix milliseconds (`0` if none).
     pub last_sweep_ms: i64,
-    /// Aggregate traffic-light status across all 8 boxes.
+    /// Aggregate traffic-light status across all 10 boxes.
     pub overall_status: HudStatus,
     /// Human-readable header verdict banner text.
     pub verdict_label: String,
@@ -133,7 +133,7 @@ pub struct HudSnapshot {
     pub findings_24h_count: usize,
     /// Explicit read-only safety guarantee (`true` = zero execution or kill authority).
     pub zero_exec_authority: bool,
-    /// Ordered 8 HUD boxes (`index` `1..=8`).
+    /// Ordered 10 HUD boxes (`index` `1..=10`).
     pub boxes: Vec<HudBox>,
 }
 
@@ -581,7 +581,7 @@ fn build_tools_metrics(rows: &[ToolAccuracyRow], findings: &[HudFinding]) -> (Va
     )
 }
 
-/// Builds a complete 8-box [`HudSnapshot`] from live [`ReportState`] at `now_ms`.
+/// Builds a complete 10-box [`HudSnapshot`] from live [`ReportState`] at `now_ms`.
 pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
     let active_findings_count = state.active_findings.len();
     let active_critical_count = state
@@ -1152,6 +1152,43 @@ pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
         findings: ji_findings,
     };
 
+    // ── Box 10: Calypso Live Inputs & Parity ─────────────────────────────────
+    // The evaluator owns every rule: this box only maps its health and findings to a light.
+    let cal = &state.calypso_summary;
+    let cal_health = find_health(&state.health, "EVAL.CALYPSO", "CALYPSO");
+    let cal_findings = collect_box_findings(state, now_ms, |f| {
+        evaluator_matches(&f.evaluator, "EVAL.CALYPSO", "CALYPSO")
+    });
+    let cal_has_data = cal
+        .get("inputs")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| !rows.is_empty());
+    let cal_extra: Vec<String> = cal
+        .get("error")
+        .and_then(Value::as_str)
+        .map(|err| format!("Calypso input sweep failed: {err}"))
+        .into_iter()
+        .collect();
+    let (cal_raw_status, cal_raw_badge) =
+        classify_brick(cal_health, &cal_findings, cal_has_data, "IDLE");
+    let (cal_status, cal_badge) = apply_stale_downgrade(
+        cal_raw_status,
+        cal_raw_badge,
+        is_sweep_stale || is_health_stale(cal_health, now_ms),
+    );
+
+    let box_calypso = HudBox {
+        id: "calypso".to_owned(),
+        index: 10,
+        title: "Calypso Live Inputs & Parity".to_owned(),
+        subtitle: "EVAL.CALYPSO".to_owned(),
+        status: cal_status,
+        badge: cal_badge,
+        reasons: collect_reasons(cal_health, &cal_findings, cal_extra),
+        metrics: cal.clone(),
+        findings: cal_findings,
+    };
+
     let boxes = vec![
         box_overview,
         box_spatial,
@@ -1162,6 +1199,7 @@ pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
         box_routing,
         box_runtime,
         box_jack_infinity,
+        box_calypso,
     ];
 
     let broken_count = boxes.iter().filter(|b| b.status == HudStatus::Red).count();
@@ -1184,7 +1222,7 @@ pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
     } else if warn_count > 0 {
         (HudStatus::Amber, "WARNINGS ACTIVE".to_owned())
     } else if healthy_count > 0 {
-        (HudStatus::Green, "ALL 9 SYSTEMS HEALTHY".to_owned())
+        (HudStatus::Green, "ALL 10 SYSTEMS HEALTHY".to_owned())
     } else {
         (HudStatus::Slate, "IDLE — AWAITING TELEMETRY".to_owned())
     };
@@ -2378,7 +2416,94 @@ html, body {
       return body;
     }
 
+    if (box.id === "calypso") {
+      renderCalypso(body, box, m);
+      return body;
+    }
+
     return body;
+  }
+
+  const CALYPSO_INPUTS = [
+    "rosetta", "tlob80", "gx", "legsizer", "studs.1m", "studs.15m", "studs.atr14",
+    "vix", "spatial_nq", "spatial_dax", "kornia", "coil", "carto"
+  ];
+  // Text marks keep each light readable without colour.
+  const LIGHT_MARKS = { GREEN: "", AMBER: " !", RED: " \u2715", SLATE: " \u2013" };
+
+  function renderCalypso(body, box, m) {
+    const rows = Array.isArray(m.inputs) ? m.inputs : [];
+    const model = m.model && typeof m.model === "object" ? m.model : {};
+    const bridge = m.bridge && typeof m.bridge === "object" ? m.bridge : {};
+    const ses = m.session && typeof m.session === "object" ? m.session : null;
+    const num = (v, dec, unit) => (finiteNum(v) === null ? "N/A" : v.toFixed(dec) + (unit || ""));
+    const txt = (v) => (v === undefined || v === null || v === "" ? "N/A" : String(v));
+    const cell = (label, value) => kv(label, value, value === "N/A");
+
+    if (rows.length === 0) {
+      body.appendChild(el("div", "muted-note", m.error ? String(m.error) : "Awaiting EVAL.CALYPSO telemetry."));
+    } else {
+      body.appendChild(el("div", "muted-note", "Model " + txt(model.model_version)));
+      const parity = el("div", "kv-grid cols-3");
+      const nodes = finiteNum(model.active_nodes_nonzero);
+      parity.appendChild(cell("Nodes live", nodes === null ? "N/A" : String(nodes) + "/20"));
+      parity.appendChild(cell("Nodes t-varying", txt(model.active_nodes_t_varying)));
+      parity.appendChild(cell("Ring depth", num(model.ring_depth_mins, 0, "m")));
+      parity.appendChild(cell("Latency", num(model.latency_ms, 0, "ms")));
+      parity.appendChild(cell("Sniper / gate", num(model.sniper_score, 3) + " / " + num(model.gate_score_min, 3)));
+      parity.appendChild(cell("p take / exp R", num(model.p_take, 2) + " / " + num(model.exp_r, 2)));
+      parity.appendChild(cell("p whip / spatial", num(model.p_whipsaw, 2) + " / " + num(model.spatial_p_whipsaw, 2)));
+      parity.appendChild(cell("Rosetta move", txt(model.rosetta_move)));
+      parity.appendChild(cell("Decision", txt(model.decision)));
+      body.appendChild(parity);
+
+      const pills = el("div", "pill-row");
+      CALYPSO_INPUTS.forEach((id) => {
+        const row = rows.find((r) => r && r.id === id) || {};
+        const light = String(row.status || "SLATE").toUpperCase();
+        const pill = el("span", "mini-pill " + statusClass(light), id + (LIGHT_MARKS[light] || ""));
+        pill.title = light + ": " + txt(row.detail) + " (age " + fmtAge(row.age_s) + ")";
+        pills.appendChild(pill);
+      });
+      body.appendChild(pills);
+      if (ses) {
+        const open = (v) => (v ? "open" : "closed");
+        body.appendChild(el("div", "muted-note",
+          "NQ " + open(ses.nq_open) + " \u2022 DAX " + open(ses.dax_open) + " \u2022 US cash " + open(ses.us_rth) +
+          (ses.almanac_halted ? " \u2022 ALMANAC HALT" : "") + " \u2022 \u2013 = not expected live"));
+      }
+
+      const gate = el("div", "kv-grid cols-3");
+      const ev = bridge.ev19m_unplugged;
+      gate.appendChild(cell("EV-19.4M", ev === true ? "UNPLUGGED" : ev === false ? "PLUGGED" : "N/A"));
+      gate.appendChild(cell("exp R floor", num(bridge.exp_r_floor, 2)));
+      const trail = [model.sl_pts, model.mfe_activate_pts, model.mfe_trail_dist_pts]
+        .map((v) => num(v, 0)).join("/");
+      const exitWord = bridge.exit_ok === true ? " OK" : bridge.exit_ok === false ? " BAD" : " unconfirmed";
+      gate.appendChild(cell("Exit sl/arm/trail", trail + exitWord));
+      gate.appendChild(cell("Size \u00a3/pt (cap 0.05)", num(bridge.size_gbp_pt, 2)));
+      gate.appendChild(cell("Executor size dial", num(bridge.dial_size_gbp_pt, 2)));
+      gate.appendChild(cell("Emitted / vetoed", txt(bridge.emitted_count) + " / " + txt(bridge.vetoed_count)));
+      body.appendChild(gate);
+      body.appendChild(el("div", "muted-note", "Bridge exit " + txt(bridge.exit_mode) + " \u2022 last id " + txt(bridge.last_id)));
+    }
+
+    const active = (box.findings || []).filter((f) => f.active);
+    if (active.length === 0) {
+      body.appendChild(el("div", "muted-note", "0 active unresolved alerts."));
+      return;
+    }
+    active.slice(0, 4).forEach((f) => {
+      const line = el("div", "alert-line");
+      line.appendChild(el("span", "mini-pill " + (f.severity === "Critical" ? "st-RED" : "st-AMBER"), f.code));
+      const summary = el("span", "alert-line-txt", f.summary);
+      summary.title = f.summary;
+      line.appendChild(summary);
+      body.appendChild(line);
+    });
+    if (active.length > 4) {
+      body.appendChild(el("div", "muted-note", "+" + String(active.length - 4) + " more active in the drawer."));
+    }
   }
 
   function renderDrawer(box) {

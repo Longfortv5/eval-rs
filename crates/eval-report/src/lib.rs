@@ -111,4 +111,8 @@ pub struct ReportState {
     /// Structured summary for Box 9: Jack Infinity Live (Hydrogen High, RAP :8988, £0.50/pt, +100pt target).
     #[serde(default)]
     pub jack_infinity_summary: serde_json::Value,
+    /// Structured summary for Box 10: Calypso upstream inputs (`inputs`, each with `id` and
+    /// `status`), model feature parity (`model`), bridge gate (`bridge`) and `session`.
+    #[serde(default)]
+    pub calypso_summary: serde_json::Value,
 }
