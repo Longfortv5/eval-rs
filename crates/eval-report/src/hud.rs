@@ -637,7 +637,7 @@ pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
     let uptime_s = val_u64(rt, "uptime_s", 0);
     let zero_exec_authority = val_bool(rt, "zero_exec_authority", true);
 
-    // ── Box 1: Master 5-Brick Overview ────────────────────────────────────────
+    // ── Box 1: Master Evaluator Overview ──────────────────────────────────────
     let all_findings = collect_box_findings(state, now_ms, |_| true);
     let any_unhealthy = state
         .health
@@ -719,7 +719,7 @@ pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
     let box_overview = HudBox {
         id: "overview".to_owned(),
         index: 1,
-        title: "Master 5-Brick Overview".to_owned(),
+        title: "Master Evaluator Overview".to_owned(),
         subtitle: "ALL EVALUATORS".to_owned(),
         status: ov_status,
         badge: ov_badge,
@@ -1265,7 +1265,7 @@ const HUD_HTML: &str = r##"<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Master Evaluator — Live 8-Feature HUD</title>
+<title>Master Evaluator — Live 10-Box HUD</title>
 <style>
 :root {
   color-scheme: dark;

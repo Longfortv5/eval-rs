@@ -559,6 +559,10 @@ fn test_hud_snapshot_traffic_lights_na_accuracy_and_serde_backcompat() {
 
     let by_id = |id: &str| snap.boxes.iter().find(|b| b.id == id).expect("box exists");
     assert_eq!(by_id("overview").status, HudStatus::Red);
+    assert_eq!(by_id("overview").title, "Master Evaluator Overview");
+    assert!(
+        render_hud_html().contains("<title>Master Evaluator — Live 10-Box HUD</title>")
+    );
     assert_eq!(by_id("spatial").status, HudStatus::Red);
     assert!(by_id("spatial").reasons[0].contains("Door blind to wall 2.0pt away"));
     assert_eq!(by_id("rosetta").status, HudStatus::Amber);
