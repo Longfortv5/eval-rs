@@ -1124,21 +1124,15 @@ fn jack_infinity_loop_and_hung_turn_flags_box_9_and_overview_red() {
     assert!(html.contains("uncompleted_tool_calls"), "Box 9 JS card must surface uncompleted_tool_calls");
 }
 
-const CALYPSO_INPUT_IDS: [&str; 13] = [
-    "rosetta",
-    "tlob80",
-    "gx",
-    "legsizer",
-    "studs.1m",
+const CALYPSO_INPUT_IDS: [&str; 6] = [
+    "bigmove_engine",
+    "trial_bridge",
     "studs.15m",
-    "studs.atr14",
-    "vix",
-    "spatial_nq",
-    "spatial_dax",
-    "kornia",
-    "coil",
-    "carto",
+    "studs.1h",
+    "size_dial",
+    "deploy_nq",
 ];
+
 
 fn calypso_health(ts_ms: i64) -> EvaluatorHealth {
     EvaluatorHealth {
@@ -1151,39 +1145,48 @@ fn calypso_health(ts_ms: i64) -> EvaluatorHealth {
     }
 }
 
-/// Summary of a 20/20 model behind a trained-exit bridge; `us_rth` and the gx light vary.
-fn calypso_summary(us_rth: bool, gx_light: &str) -> serde_json::Value {
+/// Summary of a live `BIGMOVE_V1` engine behind a `LIVE_BIGMOVE_0.02` bridge; `nq_open` and the
+/// studs light vary.
+fn calypso_summary(nq_open: bool, studs_light: &str) -> serde_json::Value {
     let inputs: Vec<serde_json::Value> = CALYPSO_INPUT_IDS
         .iter()
         .map(|id| {
-            let light = if *id == "gx" { gx_light } else { "GREEN" };
+            let light = if id.starts_with("studs") { studs_light } else { "GREEN" };
             serde_json::json!({"id": id, "status": light, "age_s": 4, "detail": "ok"})
         })
         .collect();
     serde_json::json!({
-        "session": {"nq_open": us_rth, "dax_open": us_rth, "us_rth": us_rth, "almanac_halted": false},
+        "session": {"nq_open": nq_open, "almanac_halted": false},
         "inputs": inputs,
         "model": {
-            "model_version": "CALYPSO_R_V4_ROSETTA_MFE",
-            "active_nodes_nonzero": 20,
-            "active_nodes_t_varying": 18,
-            "ring_depth_mins": 360,
-            "latency_ms": 41.0,
-            "sl_pts": 40.0,
-            "mfe_activate_pts": 32.0,
-            "mfe_trail_dist_pts": 34.0
+            "strategy": "CALYPSO_BIGMOVE_V1_SINGLE_SLOT_WIDE",
+            "rosetta_used": false,
+            "last_bar_close": 26420.2,
+            "ny_time_et": "14:07",
+            "in_rth_window": true,
+            "atr15": 83.79,
+            "adx15": 31.34,
+            "adx60": 31.09,
+            "position_state": "OPEN",
+            "bars_loaded": 480,
+            "stats": {"closed_trades": 1, "wins": 1, "win_rate_pct": 100.0, "net_pts": 52.6}
         },
         "bridge": {
-            "ev19m_unplugged": true,
-            "exp_r_floor": -1.0,
-            "exit_mode": "PURE_EVENT_MFE_TRAIL_40_32_34",
-            "exit_ok": true,
-            "size_gbp_pt": 0.05,
-            "dial_size_gbp_pt": 0.05,
-            "emitted_count": 0,
+            "status": "LIVE_BIGMOVE_0.02",
+            "model_version": "CALYPSO_BIGMOVE_V1_SINGLE_SLOT_WIDE",
+            "stream_in": "shadow.CALYPSO_BIGMOVE.EV",
+            "stream_out": "sig.CALYPSO.EV",
+            "single_slot_guard": "enabled",
+            "size_gbp_pt": 0.02,
+            "dial_size_gbp_pt": 0.02,
+            "target_cap_pts": 500.0,
+            "emitted_count": 2,
             "vetoed_count": 0,
+            "vetoed_gate_count": 0,
+            "vetoed_single_slot_count": 0,
             "last_id": "0-0"
-        }
+        },
+        "deploy": {"present": true, "enabled": true, "allowed_sides": ["LONG", "SHORT"]}
     })
 }
 
@@ -1221,7 +1224,7 @@ fn calypso_state(ts_ms: i64, findings: Vec<Finding>, summary: serde_json::Value)
 }
 
 #[test]
-fn calypso_box_10_is_green_for_full_parity_and_slate_without_telemetry() {
+fn calypso_box_10_is_green_for_live_bigmove_v1_and_slate_without_telemetry() {
     let base_ms = 1_796_396_533_000_i64;
     let state = calypso_state(base_ms, Vec::new(), calypso_summary(true, "GREEN"));
     let snap = build_hud_snapshot(&state, base_ms + 1_000);
@@ -1229,12 +1232,13 @@ fn calypso_box_10_is_green_for_full_parity_and_slate_without_telemetry() {
     let cal = &snap.boxes[9];
     assert_eq!(cal.id, "calypso");
     assert_eq!(cal.index, 10);
-    assert_eq!(cal.title, "Calypso Live Inputs & Parity");
+    assert_eq!(cal.title, "Calypso Big-Move V1 (Live)");
     assert_eq!(cal.subtitle, "EVAL.CALYPSO");
     assert_eq!(cal.status, HudStatus::Green);
     assert_eq!(cal.badge, "PASS");
     assert!(cal.reasons.is_empty(), "{:?}", cal.reasons);
-    assert_eq!(cal.metrics["model"]["active_nodes_nonzero"], 20);
+    assert_eq!(cal.metrics["model"]["strategy"], "CALYPSO_BIGMOVE_V1_SINGLE_SLOT_WIDE");
+    assert_eq!(cal.metrics["bridge"]["size_gbp_pt"], 0.02);
 
     let idle = build_hud_snapshot(&ReportState::default(), base_ms);
     assert_eq!(idle.boxes[9].status, HudStatus::Slate);
@@ -1253,19 +1257,19 @@ fn calypso_critical_findings_turn_box_10_and_overview_red_and_warn_turns_it_ambe
     let base_ms = 1_796_396_533_000_i64;
     for (code, entity, summary) in [
         (
-            "CALYPSO_NODES_ZERO",
-            "calypso.active_nodes_nonzero",
-            "all 20 training nodes are zero",
+            "CALYPSO_ENGINE_STALE",
+            "bigmove_engine",
+            "heartbeat age is 600s, limit 180s",
         ),
         (
-            "CALYPSO_EXP_R_MUTE",
-            "bridge.exp_r_floor",
-            "exp_r_floor is 0: mute switch",
+            "CALYPSO_SINGLE_SLOT_OFF",
+            "trial_bridge",
+            "single_slot_guard is disabled, expected enabled",
         ),
         (
-            "CALYPSO_EV19M_PLUGGED",
-            "bridge.ev19m_unplugged",
-            "EV-19.4M is not unplugged",
+            "CALYPSO_SIZE_MISMATCH",
+            "size_dial",
+            "stake dial is 0.05 GBP/pt, live contract is 0.02",
         ),
     ] {
         let finding = calypso_finding(code, Severity::Critical, entity, summary, base_ms);
@@ -1290,10 +1294,10 @@ fn calypso_critical_findings_turn_box_10_and_overview_red_and_warn_turns_it_ambe
     }
 
     let warn = calypso_finding(
-        "CALYPSO_NODES_MISSING",
+        "CALYPSO_DEPLOY_OFF",
         Severity::Warn,
-        "calypso.active_nodes_nonzero",
-        "active_nodes_nonzero is absent",
+        "deploy_nq",
+        "CALYPSO family is not enabled for LONG and SHORT",
         base_ms,
     );
     let state = calypso_state(base_ms, vec![warn], calypso_summary(true, "GREEN"));
@@ -1320,13 +1324,13 @@ fn calypso_failed_sweep_is_broken_with_the_cause() {
 }
 
 #[test]
-fn calypso_off_hours_gx_not_live_is_not_a_false_red() {
+fn calypso_closed_session_informational_findings_are_not_a_false_red() {
     let base_ms = 1_796_396_533_000_i64;
     let info = calypso_finding(
-        "CALYPSO_GX_NOT_LIVE",
+        "CALYPSO_INPUT_STALE",
         Severity::Info,
-        "gx",
-        "gx status is last_session (session closed, informational)",
+        "studs.15m",
+        "CALYPSO studs.15m: stale, age 5000s > 300s (NQ closed, informational)",
         base_ms,
     );
     // The router never activates Info findings; also cover one that reaches the list anyway.
@@ -1340,7 +1344,7 @@ fn calypso_off_hours_gx_not_live_is_not_a_false_red() {
 }
 
 #[test]
-fn calypso_card_renderer_lists_all_inputs_and_gate_fields() {
+fn calypso_card_renderer_shows_the_bigmove_contract_and_no_retired_fields() {
     let html = render_hud_html();
     assert!(html.contains("box.id === \"calypso\""));
     for id in CALYPSO_INPUT_IDS {
@@ -1350,21 +1354,110 @@ fn calypso_card_renderer_lists_all_inputs_and_gate_fields() {
         );
     }
     for field in [
-        "model_version",
-        "active_nodes_nonzero",
-        "active_nodes_t_varying",
-        "ring_depth_mins",
-        "latency_ms",
-        "ev19m_unplugged",
-        "exp_r_floor",
-        "exit_mode",
+        "strategy",
+        "last_bar_close",
+        "ny_time_et",
+        "in_rth_window",
+        "atr15",
+        "adx15",
+        "adx60",
+        "position_state",
+        "closed_trades",
+        "win_rate_pct",
+        "net_pts",
+        "single_slot_guard",
         "size_gbp_pt",
         "dial_size_gbp_pt",
         "emitted_count",
         "vetoed_count",
+        "vetoed_single_slot_count",
         "last_id",
     ] {
         assert!(html.contains(field), "card must surface {field}");
     }
+    let card = &html[html.find("function renderCalypso").expect("calypso renderer")
+        ..html.find("function renderDrawer").expect("drawer renderer")];
+    for retired in [
+        "ev19m",
+        "exp_r_floor",
+        "sniper_score",
+        "p_take",
+        "p_whipsaw",
+        "tlob80",
+        "active_nodes",
+        "ring_depth",
+        "rosetta",
+        "exit_mode",
+        "mfe_trail",
+        "40/32/34",
+    ] {
+        assert!(!card.contains(retired), "card still shows retired {retired}");
+    }
     assert!(!html.contains("innerHTML"));
+}
+
+fn romeo_state(base_ms: i64, romeo_detached: bool) -> ReportState {
+    ReportState {
+        health: vec![EvaluatorHealth {
+            name: "EVAL.JACK_INFINITY".to_owned(),
+            status: EvaluatorStatus::Healthy,
+            last_sweep_ms: base_ms,
+            sweep_latency_ms: 4.0,
+            active_findings: 0,
+            last_error: None,
+        }],
+        jack_infinity_summary: serde_json::json!({
+            "model": "gemini-4-hydrogen-high",
+            "jack_stake_gbp": 0.01,
+            "daily_pnl_pts": 0.0,
+            "daily_target_pts": 100.0,
+            "profit_protect": false,
+            "romeo_detached": romeo_detached,
+            "rap_exec": true,
+            "rap_8988_ok": true,
+            "open_fds": 24,
+            "fallback_required": false,
+            "supervisor_pauses": [],
+        }),
+        runtime_summary: serde_json::json!({
+            "ts_ms": base_ms,
+            "sweep_ms": 8.0,
+            "sweep_budget_ms": 50.0,
+        }),
+        ..ReportState::default()
+    }
+}
+
+#[test]
+fn box_9_is_green_when_romeo_is_detached_from_jack_and_red_on_a_real_conflict() {
+    let base_ms = 1_796_396_533_000_i64;
+
+    // ROMEO enabled but fed only by its own hunt source: detached, so Box 9 is not red.
+    let detached = build_hud_snapshot(&romeo_state(base_ms, true), base_ms + 1_000);
+    let box9 = detached.boxes.iter().find(|b| b.id == "jack_infinity").unwrap();
+    assert_eq!(box9.status, HudStatus::Green, "{:?}", box9.reasons);
+    assert!(
+        box9.reasons.iter().all(|r| !r.contains("ROMEO_CONFLICT")),
+        "{:?}",
+        box9.reasons
+    );
+
+    // ROMEO enabled with a JACK source, or unverifiable, while JACK RAP is live: conflict.
+    let conflict = build_hud_snapshot(&romeo_state(base_ms, false), base_ms + 1_000);
+    let box9 = conflict.boxes.iter().find(|b| b.id == "jack_infinity").unwrap();
+    assert_eq!(box9.status, HudStatus::Red);
+    assert!(
+        box9.reasons.iter().any(|r| r.contains("ROMEO_CONFLICT")),
+        "{:?}",
+        box9.reasons
+    );
+    assert_eq!(conflict.overall_status, HudStatus::Red);
+}
+
+#[test]
+fn box_9_card_labels_the_romeo_pill_from_romeo_detached() {
+    let html = render_hud_html();
+    assert!(html.contains("ROMEO DETACHED"));
+    assert!(html.contains("ROMEO CONFLICT"));
+    assert!(html.contains("m.romeo_detached"));
 }

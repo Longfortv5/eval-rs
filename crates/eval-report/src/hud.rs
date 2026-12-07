@@ -1056,7 +1056,10 @@ pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
 
     let mut ji_extra = Vec::new();
     if ji_present && rap_exec && !romeo_detached {
-        ji_extra.push("ROMEO_CONFLICT: reverse:romeo:enabled=1 while JACK RAP live".to_owned());
+        ji_extra.push(
+            "ROMEO_CONFLICT: ROMEO is enabled with a JACK or unverified source while JACK RAP live"
+                .to_owned(),
+        );
     }
     if ji_present && open_fds >= 500 {
         ji_extra.push(format!("FD leak detected: open_fds={open_fds} >= 500"));
@@ -1152,7 +1155,7 @@ pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
         findings: ji_findings,
     };
 
-    // ── Box 10: Calypso Live Inputs & Parity ─────────────────────────────────
+    // ── Box 10: Calypso Big-Move V1 (Live) ───────────────────────────────────
     // The evaluator owns every rule: this box only maps its health and findings to a light.
     let cal = &state.calypso_summary;
     let cal_health = find_health(&state.health, "EVAL.CALYPSO", "CALYPSO");
@@ -1180,7 +1183,7 @@ pub fn build_hud_snapshot(state: &ReportState, now_ms: i64) -> HudSnapshot {
     let box_calypso = HudBox {
         id: "calypso".to_owned(),
         index: 10,
-        title: "Calypso Live Inputs & Parity".to_owned(),
+        title: "Calypso Big-Move V1 (Live)".to_owned(),
         subtitle: "EVAL.CALYPSO".to_owned(),
         status: cal_status,
         badge: cal_badge,
@@ -2425,8 +2428,7 @@ html, body {
   }
 
   const CALYPSO_INPUTS = [
-    "rosetta", "tlob80", "gx", "legsizer", "studs.1m", "studs.15m", "studs.atr14",
-    "vix", "spatial_nq", "spatial_dax", "kornia", "coil", "carto"
+    "bigmove_engine", "trial_bridge", "studs.15m", "studs.1h", "size_dial", "deploy_nq"
   ];
   // Text marks keep each light readable without colour.
   const LIGHT_MARKS = { GREEN: "", AMBER: " !", RED: " \u2715", SLATE: " \u2013" };
@@ -2435,28 +2437,18 @@ html, body {
     const rows = Array.isArray(m.inputs) ? m.inputs : [];
     const model = m.model && typeof m.model === "object" ? m.model : {};
     const bridge = m.bridge && typeof m.bridge === "object" ? m.bridge : {};
+    const deploy = m.deploy && typeof m.deploy === "object" ? m.deploy : {};
     const ses = m.session && typeof m.session === "object" ? m.session : null;
+    const stats = model.stats && typeof model.stats === "object" ? model.stats : {};
     const num = (v, dec, unit) => (finiteNum(v) === null ? "N/A" : v.toFixed(dec) + (unit || ""));
     const txt = (v) => (v === undefined || v === null || v === "" ? "N/A" : String(v));
+    const yn = (v) => (v === true ? "yes" : v === false ? "no" : "N/A");
     const cell = (label, value) => kv(label, value, value === "N/A");
 
     if (rows.length === 0) {
       body.appendChild(el("div", "muted-note", m.error ? String(m.error) : "Awaiting EVAL.CALYPSO telemetry."));
     } else {
-      body.appendChild(el("div", "muted-note", "Model " + txt(model.model_version)));
-      const parity = el("div", "kv-grid cols-3");
-      const nodes = finiteNum(model.active_nodes_nonzero);
-      parity.appendChild(cell("Nodes live", nodes === null ? "N/A" : String(nodes) + "/20"));
-      parity.appendChild(cell("Nodes t-varying", txt(model.active_nodes_t_varying)));
-      parity.appendChild(cell("Ring depth", num(model.ring_depth_mins, 0, "m")));
-      parity.appendChild(cell("Latency", num(model.latency_ms, 0, "ms")));
-      parity.appendChild(cell("Sniper / gate", num(model.sniper_score, 3) + " / " + num(model.gate_score_min, 3)));
-      parity.appendChild(cell("p take / exp R", num(model.p_take, 2) + " / " + num(model.exp_r, 2)));
-      parity.appendChild(cell("p whip / spatial", num(model.p_whipsaw, 2) + " / " + num(model.spatial_p_whipsaw, 2)));
-      parity.appendChild(cell("Rosetta move", txt(model.rosetta_move)));
-      parity.appendChild(cell("Decision", txt(model.decision)));
-      body.appendChild(parity);
-
+      body.appendChild(el("div", "muted-note", "Model " + txt(bridge.model_version || model.strategy)));
       const pills = el("div", "pill-row");
       CALYPSO_INPUTS.forEach((id) => {
         const row = rows.find((r) => r && r.id === id) || {};
@@ -2467,25 +2459,35 @@ html, body {
       });
       body.appendChild(pills);
       if (ses) {
-        const open = (v) => (v ? "open" : "closed");
         body.appendChild(el("div", "muted-note",
-          "NQ " + open(ses.nq_open) + " \u2022 DAX " + open(ses.dax_open) + " \u2022 US cash " + open(ses.us_rth) +
-          (ses.almanac_halted ? " \u2022 ALMANAC HALT" : "") + " \u2022 \u2013 = not expected live"));
+          "NQ " + (ses.nq_open ? "open" : "closed") + (ses.almanac_halted ? " \u2022 ALMANAC HALT" : "") +
+          " \u2022 \u2013 = not expected live"));
       }
 
+      const eng = el("div", "kv-grid cols-3");
+      eng.appendChild(cell("Position", txt(model.position_state)));
+      eng.appendChild(cell("Last close", num(model.last_bar_close, 2)));
+      eng.appendChild(cell("NY time", txt(model.ny_time_et)));
+      eng.appendChild(cell("RTH window", yn(model.in_rth_window)));
+      eng.appendChild(cell("ATR15", num(model.atr15, 1)));
+      eng.appendChild(cell("ADX15 / ADX60", num(model.adx15, 1) + " / " + num(model.adx60, 1)));
+      eng.appendChild(cell("Closed trades", txt(stats.closed_trades)));
+      eng.appendChild(cell("Wins / win rate", txt(stats.wins) + " / " + num(stats.win_rate_pct, 0, "%")));
+      eng.appendChild(cell("Net pts", num(stats.net_pts, 1)));
+      body.appendChild(eng);
+
       const gate = el("div", "kv-grid cols-3");
-      const ev = bridge.ev19m_unplugged;
-      gate.appendChild(cell("EV-19.4M", ev === true ? "UNPLUGGED" : ev === false ? "PLUGGED" : "N/A"));
-      gate.appendChild(cell("exp R floor", num(bridge.exp_r_floor, 2)));
-      const trail = [model.sl_pts, model.mfe_activate_pts, model.mfe_trail_dist_pts]
-        .map((v) => num(v, 0)).join("/");
-      const exitWord = bridge.exit_ok === true ? " OK" : bridge.exit_ok === false ? " BAD" : " unconfirmed";
-      gate.appendChild(cell("Exit sl/arm/trail", trail + exitWord));
-      gate.appendChild(cell("Size \u00a3/pt (cap 0.05)", num(bridge.size_gbp_pt, 2)));
+      gate.appendChild(cell("Bridge status", txt(bridge.status)));
+      gate.appendChild(cell("Single-slot guard", txt(bridge.single_slot_guard)));
+      gate.appendChild(cell("Size \u00a3/pt (live 0.02)", num(bridge.size_gbp_pt, 2)));
       gate.appendChild(cell("Executor size dial", num(bridge.dial_size_gbp_pt, 2)));
+      gate.appendChild(cell("Target cap", num(bridge.target_cap_pts, 0, " pt")));
+      gate.appendChild(cell("Deploy NQ", deploy.enabled === true ? "ENABLED" : deploy.enabled === false ? "OFF" : "N/A"));
       gate.appendChild(cell("Emitted / vetoed", txt(bridge.emitted_count) + " / " + txt(bridge.vetoed_count)));
+      gate.appendChild(cell("Gate / slot vetoes", txt(bridge.vetoed_gate_count) + " / " + txt(bridge.vetoed_single_slot_count)));
+      gate.appendChild(cell("Bars loaded", txt(model.bars_loaded)));
       body.appendChild(gate);
-      body.appendChild(el("div", "muted-note", "Bridge exit " + txt(bridge.exit_mode) + " \u2022 last id " + txt(bridge.last_id)));
+      body.appendChild(el("div", "muted-note", "In " + txt(bridge.stream_in) + " \u2022 out " + txt(bridge.stream_out) + " \u2022 last id " + txt(bridge.last_id)));
     }
 
     const active = (box.findings || []).filter((f) => f.active);
